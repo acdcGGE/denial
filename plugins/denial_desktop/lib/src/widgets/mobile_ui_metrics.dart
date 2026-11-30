@@ -10,6 +10,10 @@ import 'shade/shade_reference_geometry.dart';
 /// [visual] for the same reason or their apparent size changes between a
 /// heads-up notification and the notification shade.
 final class MobileUiMetrics {
+  /// How dark a full-screen sheet of glass on a phone is, such as home's
+  /// app drawer and the shade, so they read as one material.
+  static const double sheetDarkness = 0.55;
+
   const MobileUiMetrics._(this._visualScale);
 
   factory MobileUiMetrics.of(BuildContext context) =>
@@ -18,6 +22,21 @@ final class MobileUiMetrics {
   final double _visualScale;
 
   double visual(double dimension) => dimension * _visualScale;
+
+  /// Which way a notification swipes away. A tablet keeps it toward the
+  /// start edge: its landscape shade has the controls column at the end,
+  /// where a card swiped that way would stay in view. A phone takes both.
+  /// Measured in the shell's logical pixels: the shade lays out a scaled
+  /// reference viewport, so its size is scaled back first. At the handheld
+  /// density of 225 logical pixels an inch a large phone is about 610 wide;
+  /// the smallest tablets are well past 800.
+  static DismissDirection notificationDismissDirection(BuildContext context) {
+    final screen =
+        MediaQuery.sizeOf(context) * ShadeReferenceGeometry.scaleOf(context);
+    return screen.shortestSide >= 800
+        ? DismissDirection.endToStart
+        : DismissDirection.horizontal;
+  }
 
   EdgeInsets visualInsets({
     double left = 0,
@@ -37,6 +56,22 @@ final class MobileUiMetrics {
 /// Text sizes are logical font sizes because the shade's [MediaQuery]
 /// resolves them. Other content dimensions are passed through
 /// [MobileUiMetrics.visual] at the point of use.
+/// The playing media's card in the shade and on the lock screen.
+abstract final class MobileMediaMetrics {
+  static const double artwork = 76;
+  static const double artworkRadius = 14;
+  static const double appFontSize = 15;
+  static const double seekExtent = 32;
+  static const double trackHeight = 4;
+  static const double thumb = 14;
+  static const double timeFontSize = 14;
+  static const double control = 52;
+  static const double controlIcon = 30;
+  static const double playControl = 64;
+  static const double playIcon = 36;
+  static const double controlSpacing = 28;
+}
+
 abstract final class MobileNotificationMetrics {
   static const double horizontalMargin = 16;
   static const double rowSpacing = 10;

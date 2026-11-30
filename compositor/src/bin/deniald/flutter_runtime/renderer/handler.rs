@@ -10,8 +10,7 @@ pub(super) mod native_client;
 mod open_gl;
 #[path = "handler/scene_composer.rs"]
 mod scene_composer;
-#[path = "stagecraft/mod.rs"]
-mod stagecraft;
+use denial_stagecraft as stagecraft;
 use native_client::NativeClientState;
 pub(crate) use stagecraft::client_formats;
 
@@ -28,31 +27,15 @@ struct WindowGrades {
     graded: HashMap<i64, GradedTexture>,
 }
 
-/// What a window texture's copy does: the surface's own conversion into the
-/// scene and its alpha mode, then its app's look.
-#[derive(Clone)]
-pub(in crate::flutter_runtime) struct Grade {
-    transform: Option<crate::color_space::SurfaceTransform>,
-    alpha: crate::color_space::AlphaMode,
-    look: Option<Arc<crate::output_color::Lut>>,
+pub(in crate::flutter_runtime) use denial_stagecraft::Grade;
+
+/// The GLES copy pass for a window's grade.
+trait GradeCopy {
+    fn copy_color(&self, look: u32) -> CopyColor;
+    fn conversion(&self) -> Option<Conversion>;
 }
 
-impl Grade {
-    fn same(&self, other: &Self) -> bool {
-        self.transform == other.transform
-            && self.alpha == other.alpha
-            && match (&self.look, &other.look) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-
-    /// Converted HDR or extended content keeps more than 8 bits.
-    fn float(&self) -> bool {
-        self.transform.is_some_and(|transform| transform.float)
-    }
-
+impl GradeCopy for Grade {
     /// The copy pass that grades with look texture `look` (0 for none).
     fn copy_color(&self, look: u32) -> CopyColor {
         CopyColor {
@@ -153,6 +136,8 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     transfers: HashMap<u32, Arc<crate::gpu_transfer::TransferTarget>>,
     pub(in crate::flutter_runtime) completion_owner: Mutex<Weak<FlutterGlHandler>>,
     shader_blit: Mutex<Option<ShaderBlit>>,
+    /// The copy for external textures, made the first time one is copied.
+    external_shader_blit: Mutex<Option<ShaderBlit>>,
     /// App ids by external texture, for app looks.
     texture_apps: Mutex<HashMap<i64, Arc<str>>>,
     window_grades: Mutex<WindowGrades>,
@@ -200,6 +185,10 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     /// the Vulkan shell GLES draws nothing in most frames: the wait is
     /// queued before its next command (`gles_catch_up`), not per frame.
     gles_owed: Mutex<Vec<OwnedFd>>,
+    /// Output views whose last draws changed the scene itself, not only client
+    /// buffers, with when. The frame scheduler reads them to clock the shell
+    /// from the outputs it moves on.
+    scene_changes: Mutex<Vec<(i64, Instant)>>,
 }
 
 impl FlutterGlHandler {
@@ -232,6 +221,7 @@ impl FlutterGlHandler {
         let mut broker_descriptors = Vec::new();
         let mut transfers = HashMap::new();
         let scene_composer = scene_composer::create_scene_composer(&render_context);
+        let needs_gles_stencil = scene_composer.is_none();
 
         for pool in output_pools {
             let width =
@@ -239,21 +229,32 @@ impl FlutterGlHandler {
             let height = i32::try_from(pool.size.height)
                 .map_err(|_| "Flutter output height exceeds GLES")?;
             let mut depth_stencil = 0;
-            // Impeller wraps Denial's supplied FBO. One packed attachment can
-            // be shared by one output's rotating FBOs because the raster
-            // runner is serial and clears it for each render pass.
-            // SAFETY: this new GLES context is current and the arguments and
-            // output pointer are valid.
-            unsafe {
-                let _ = (gl.get_error)();
-                (gl.gen_renderbuffers)(1, &mut depth_stencil);
-                (gl.bind_renderbuffer)(gl::RENDERBUFFER, depth_stencil);
-                (gl.renderbuffer_storage)(gl::RENDERBUFFER, gl::DEPTH24_STENCIL8, width, height);
-            }
-            // SAFETY: the same GLES context remains current.
-            let allocation_error = unsafe { (gl.get_error)() };
-            depth_stencils.push(depth_stencil);
-            if depth_stencil == 0 || allocation_error != gl::NO_ERROR {
+            // Impeller GLES wraps Denial's supplied FBO. One packed attachment
+            // can be shared by one output's rotating FBOs because the raster
+            // runner is serial and clears it for each render pass. With the
+            // composer the engine renders with Vulkan and never draws into
+            // these FBOs: they get none.
+            let allocation_error = if !needs_gles_stencil {
+                gl::NO_ERROR
+            } else {
+                // SAFETY: this new GLES context is current and the arguments
+                // and output pointer are valid.
+                unsafe {
+                    let _ = (gl.get_error)();
+                    (gl.gen_renderbuffers)(1, &mut depth_stencil);
+                    (gl.bind_renderbuffer)(gl::RENDERBUFFER, depth_stencil);
+                    (gl.renderbuffer_storage)(
+                        gl::RENDERBUFFER,
+                        gl::DEPTH24_STENCIL8,
+                        width,
+                        height,
+                    );
+                }
+                depth_stencils.push(depth_stencil);
+                // SAFETY: the same GLES context remains current.
+                unsafe { (gl.get_error)() }
+            };
+            if needs_gles_stencil && (depth_stencil == 0 || allocation_error != gl::NO_ERROR) {
                 warn!(
                     renderbuffer = depth_stencil,
                     error = format_args!("{allocation_error:#x}"),
@@ -377,7 +378,7 @@ impl FlutterGlHandler {
                     || attachment_error != gl::NO_ERROR
                     || framebuffer_status != gl::FRAMEBUFFER_COMPLETE
                     || (!offscreen && actual_samples > 1)
-                    || (!offscreen && actual_stencil_bits < 8)
+                    || (needs_gles_stencil && !offscreen && actual_stencil_bits < 8)
                 {
                     warn!(
                         output = ?pool.output_id,
@@ -512,7 +513,7 @@ impl FlutterGlHandler {
                         || render_status != gl::FRAMEBUFFER_COMPLETE
                         || render_error != gl::NO_ERROR
                         || actual_samples > 1
-                        || actual_stencil_bits < 8
+                        || (needs_gles_stencil && actual_stencil_bits < 8)
                     {
                         warn!(
                             texture = target.render_texture,
@@ -645,6 +646,7 @@ impl FlutterGlHandler {
             transfers,
             completion_owner: Mutex::new(Weak::new()),
             shader_blit: Mutex::new(shader_blit),
+            external_shader_blit: Mutex::new(None),
             texture_apps: Mutex::new(HashMap::new()),
             window_grades: Mutex::new(WindowGrades::default()),
             depth_stencils: Mutex::new(depth_stencils),
@@ -688,7 +690,19 @@ impl FlutterGlHandler {
             producer: ProducerArbiter::new(),
             shutdown_started: AtomicBool::new(false),
             scene_composer,
+            scene_changes: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// Raster thread, after an output view's draw.
+    pub(in crate::flutter_runtime) fn record_scene_change(&self, view_id: i64, changed: bool) {
+        if changed {
+            lock(&self.scene_changes).push((view_id, Instant::now()));
+        }
+    }
+
+    pub(in crate::flutter_runtime) fn take_scene_changes(&self, into: &mut Vec<(i64, Instant)>) {
+        into.append(&mut lock(&self.scene_changes));
     }
 
     pub(in crate::flutter_runtime) fn take_ready_frame(
@@ -779,18 +793,6 @@ impl FlutterGlHandler {
         lock(&self.broker).retain_output(output, index)
     }
 
-    pub(in crate::flutter_runtime) fn tag_next_frame_for_screenshot(
-        &self,
-        output: OutputId,
-        request_id: u64,
-    ) -> Result<(), &'static str> {
-        lock(&self.broker).tag_next_frame_for_screenshot(output, request_id)
-    }
-
-    pub(in crate::flutter_runtime) fn cancel_screenshot_frame(&self, request_id: u64) {
-        lock(&self.broker).cancel_screenshot_frame(request_id);
-    }
-
     pub(in crate::flutter_runtime) fn set_external_texture_sources(
         &self,
         frames: impl IntoIterator<Item = ExternalTextureFrame>,
@@ -811,8 +813,10 @@ impl FlutterGlHandler {
             texture_id,
             source,
             expects_sample,
+            hidden,
             presentation,
             damage,
+            layer,
         } in frames
         {
             let slot = sources.entry(texture_id).or_default();
@@ -823,7 +827,15 @@ impl FlutterGlHandler {
                 slot.reset_cursor_queue();
             }
             let latest_only = slot.latest_only;
-            if slot.queue(source, expects_sample, presentation, damage.as_ref(), now) {
+            let queued = slot.queue(
+                source,
+                expects_sample,
+                presentation,
+                layer,
+                damage.as_ref(),
+                now,
+            );
+            if queued | (hidden && slot.keep_newest()) {
                 changed.push(texture_id);
             }
             if slot.latest_only != latest_only {
@@ -866,9 +878,14 @@ impl FlutterGlHandler {
         let mut sources = lock(&self.external_texture_sources);
         // Per input texture: its unit rects and canvas size, None if whole.
         let mut taken = HashMap::new();
+        let mut moved = Vec::new();
         for texture_id in texture_ids {
             if let Some(slot) = sources.get_mut(texture_id) {
                 let canvas = slot.canvas_size();
+                // A layer placed anew changed more than its new rect.
+                if slot.take_layer_change() {
+                    moved.push(*texture_id);
+                }
                 taken.insert(*texture_id, slot.take_unit_damage().zip(canvas));
             }
         }
@@ -880,7 +897,7 @@ impl FlutterGlHandler {
             let Some(plan) = plan else {
                 continue;
             };
-            if let Some(rects) = Self::native_window_damage(&plan, &taken, &sources) {
+            if let Some(rects) = Self::native_window_damage(&plan, &taken, &moved, &sources) {
                 damage.push((texture_id, rects));
             }
         }
@@ -1436,6 +1453,11 @@ impl FlutterGlHandler {
         *lock(&self.texture_apps) = apps;
     }
 
+    /// The app whose window `texture_id` shows.
+    fn texture_app(&self, texture_id: i64) -> Option<Arc<str>> {
+        lock(&self.texture_apps).get(&texture_id).cloned()
+    }
+
     pub(in crate::flutter_runtime) fn app_texture_ids(&self, app_id: &str) -> Vec<i64> {
         lock(&self.texture_apps)
             .iter()
@@ -1500,6 +1522,7 @@ impl FlutterGlHandler {
             },
         };
         prepared.name = binding.texture();
+        prepared.external = false;
         prepared.resource = ExternalTextureLeaseResource::Graded {
             _source: Box::new(prepared.resource),
             _graded: binding,
@@ -1546,6 +1569,7 @@ impl FlutterGlHandler {
         }
         self.draw_graded(
             prepared.name,
+            prepared.external,
             target.texture(),
             pixel_size,
             shader_blit,
@@ -1566,16 +1590,23 @@ impl FlutterGlHandler {
         Ok(target)
     }
 
-    /// Draws texture `source` through `color` into texture `target` of
-    /// `size`. The render context is current.
+    /// Draws texture `source` (an external texture when `external`) through
+    /// `color` into texture `target` of `size`. The render context is
+    /// current.
     fn draw_graded(
         &self,
         source: u32,
+        external: bool,
         target: u32,
         size: PixelSize,
         shader_blit: ShaderBlit,
         color: CopyColor,
     ) -> Result<(), u32> {
+        let shader_blit = if external {
+            self.external_shader_blit()?
+        } else {
+            shader_blit
+        };
         let mut previous_framebuffer = 0;
         let mut framebuffer = 0;
         // SAFETY: the caller keeps the render context current; the target
@@ -1603,6 +1634,22 @@ impl FlutterGlHandler {
         // SAFETY: the framebuffer was created above in the current context.
         unsafe { (self.gl.delete_framebuffers)(1, &framebuffer) };
         copied
+    }
+
+    /// The copy program for external textures. The render context is
+    /// current.
+    fn external_shader_blit(&self) -> Result<ShaderBlit, u32> {
+        let mut slot = lock(&self.external_shader_blit);
+        if let Some(shader_blit) = *slot {
+            return Ok(shader_blit);
+        }
+        match create_external_shader_blit(self.gl) {
+            Ok(shader_blit) => Ok(*slot.insert(shader_blit)),
+            Err(error) => {
+                warn!(%error, "could not make the copy program for external textures");
+                Err(gl::INVALID_OPERATION)
+            }
+        }
     }
 
     fn create_graded_texture(
@@ -1664,6 +1711,7 @@ impl FlutterGlHandler {
                 _owned_shm: None,
                 _owned_native: None,
                 texture,
+                external: false,
                 _resource_permit: permit,
             }),
             retirements: Arc::clone(&self.retired_external_bindings),
@@ -1673,8 +1721,13 @@ impl FlutterGlHandler {
     pub(in crate::flutter_runtime) fn destroy_targets(&self) -> bool {
         let mut targets = lock(&self.targets);
         let mut shader_blit = lock(&self.shader_blit);
+        let mut external_shader_blit = lock(&self.external_shader_blit);
         let mut depth_stencils = lock(&self.depth_stencils);
-        if targets.is_empty() && shader_blit.is_none() && depth_stencils.is_empty() {
+        if targets.is_empty()
+            && shader_blit.is_none()
+            && external_shader_blit.is_none()
+            && depth_stencils.is_empty()
+        {
             return true;
         }
         let mut context = lock(&self.render_context);
@@ -1700,6 +1753,7 @@ impl FlutterGlHandler {
         lock(&self.window_grades).clear(self.gl);
         self.destroy_retired_external_bindings();
         destroy_shader_blit(self.gl, &mut shader_blit);
+        destroy_shader_blit(self.gl, &mut external_shader_blit);
         destroy_targets(self.gl, &self.display, &mut targets);
         destroy_depth_stencils(self.gl, &mut depth_stencils);
         context.clear_current()
@@ -1767,6 +1821,11 @@ impl FlutterGlHandler {
                 }
             }
         }
+        // The driver lets go of the deleted textures' storage only when the
+        // context next flushes, which may be long after the last client
+        // that needed GLES went away: until then a closed app's buffers stay.
+        // SAFETY: the Flutter render context is current, as above.
+        unsafe { (self.gl.flush)() };
     }
 
     /// Reserves a cache hit for the immediately following Flutter texture
@@ -1861,6 +1920,7 @@ impl FlutterGlHandler {
         if width == 0 || height == 0 || name == 0 {
             return false;
         }
+        let external = binding.external();
         *prepared_slot = Some(PreparedExternalTexture {
             texture_id,
             source_generation,
@@ -1869,6 +1929,7 @@ impl FlutterGlHandler {
             width,
             height,
             name,
+            external,
             resource,
             sampled_buffer,
             native_samples: Vec::new(),

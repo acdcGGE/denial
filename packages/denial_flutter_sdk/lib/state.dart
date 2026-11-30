@@ -53,7 +53,7 @@ export 'src/state/display_brightness.dart'
     show DisplayBrightnessController, displayBrightnessProvider;
 export 'src/state/display_brightness_model.dart' show DisplayBrightnessState;
 export 'src/state/display_layout.dart'
-    show DisplayLayoutController, displayLayoutProvider;
+    show DisplayLayoutController, ShellEdgeReservation, displayLayoutProvider;
 export 'src/state/fingerprint_scene.dart'
     show FingerprintScene, FingerprintSceneController, fingerprintSceneProvider;
 export 'src/state/input_device_capabilities.dart'
@@ -113,6 +113,8 @@ export 'src/state/shortcut_configuration.dart'
         ShortcutConfigurationState,
         shortcutConfigurationProvider;
 export 'src/state/suspend_modes.dart' show suspendModeCapabilitiesProvider;
+export 'src/state/power_source.dart'
+    show PowerSource, PowerSourceController, powerSourceProvider;
 export 'src/state/system_status.dart'
     show
         BatteryController,

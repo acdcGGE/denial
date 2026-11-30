@@ -66,7 +66,6 @@ pub(super) struct OutputBufferSlot {
     /// needs before it can represent the newest scene.
     pub(super) ready_damage: Option<DamageRegion>,
     pub(super) damage: DamageRegion,
-    pub(super) screenshot_request_id: Option<u64>,
     pub(super) rendered_at: Option<Instant>,
     pub(super) ready_transaction: u64,
     pub(super) feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
@@ -95,8 +94,9 @@ pub(super) struct AuthorizedOutputRequest {
 pub(super) struct OutputBufferBroker {
     pub(super) pools: Vec<OutputBufferPool>,
     pub(super) transaction: u64,
-    active_completion_id: Option<u64>,
-    pub(super) next_screenshot: Option<(OutputId, u64)>,
+    /// Requests the raster thread has begun and not completed. A scene rebuild
+    /// begins the requests that joined it as well as its own.
+    active_completion_ids: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -108,7 +108,6 @@ pub struct ReadyOutputFrame {
     pub fence: Option<OwnedFd>,
     pub damage: DamageRegion,
     pub(crate) capture_revision: u64,
-    pub screenshot_request_id: Option<u64>,
     pub rendered_at: Option<Instant>,
     pub(crate) raster_transaction: u64,
     pub request: OutputFrameRequest,
@@ -161,7 +160,6 @@ impl OutputBufferBroker {
                     fence: None,
                     ready_damage: None,
                     damage: DamageRegion::full(descriptor.size.width, descriptor.size.height),
-                    screenshot_request_id: None,
                     rendered_at: None,
                     ready_transaction: 0,
                     feedback: Vec::new(),
@@ -185,8 +183,7 @@ impl OutputBufferBroker {
         Ok(Self {
             pools,
             transaction: 0,
-            active_completion_id: None,
-            next_screenshot: None,
+            active_completion_ids: Vec::new(),
         })
     }
 
@@ -207,7 +204,6 @@ impl OutputBufferBroker {
                     slot.fence = None;
                     slot.ready_damage = None;
                     slot.rendered_at = None;
-                    slot.screenshot_request_id = None;
                     slot.ready_transaction = 0;
                     slot.request = None;
                     retired += 1;
@@ -280,13 +276,14 @@ impl OutputBufferBroker {
     }
 
     pub(super) fn begin_authorization(&mut self, completion_id: u64) {
-        self.active_completion_id = Some(completion_id);
+        if !self.active_completion_ids.contains(&completion_id) {
+            self.active_completion_ids.push(completion_id);
+        }
     }
 
     pub(super) fn complete_authorization(&mut self, completion_id: u64) -> usize {
-        if self.active_completion_id == Some(completion_id) {
-            self.active_completion_id = None;
-        }
+        self.active_completion_ids
+            .retain(|&active| active != completion_id);
         let mut released = 0;
         for pool in &mut self.pools {
             if pool
@@ -320,8 +317,9 @@ impl OutputBufferBroker {
         let Some(authorization) = pool.authorized_request else {
             return Err(RenderTargetBlocked::MissingAuthorization);
         };
-        if authorization.completion_id.is_some()
-            && authorization.completion_id != self.active_completion_id
+        if authorization
+            .completion_id
+            .is_some_and(|id| !self.active_completion_ids.contains(&id))
         {
             return Err(RenderTargetBlocked::MissingAuthorization);
         }
@@ -345,10 +343,6 @@ impl OutputBufferBroker {
         slot.fence = None;
         slot.ready_damage = None;
         slot.rendered_at = None;
-        slot.screenshot_request_id = self
-            .next_screenshot
-            .filter(|(output, _)| *output == pool.output_id)
-            .map(|(_, request_id)| request_id);
         slot.ready_transaction = 0;
         slot.request = Some(authorization.request);
         Ok(slot.framebuffer)
@@ -480,19 +474,11 @@ impl OutputBufferBroker {
                     .ready_damage
                     .take()
                     .expect("a ready output must retain its raster damage"),
-                screenshot_request_id: slot.screenshot_request_id.take(),
                 rendered_at: slot.rendered_at.take(),
                 raster_transaction,
                 request,
                 feedback: std::mem::take(&mut slot.feedback),
             });
-        }
-        if let Some((output, request_id)) = self.next_screenshot
-            && outputs.iter().any(|frame| {
-                frame.output_id == output && frame.screenshot_request_id == Some(request_id)
-            })
-        {
-            self.next_screenshot = None;
         }
         outputs
     }
@@ -570,35 +556,6 @@ impl OutputBufferBroker {
             .ok_or("Flutter output reference count overflow")?;
         Ok(())
     }
-
-    pub(super) fn tag_next_frame_for_screenshot(
-        &mut self,
-        output: OutputId,
-        request_id: u64,
-    ) -> Result<(), &'static str> {
-        if request_id == 0
-            || self.next_screenshot.is_some()
-            || !self.pools.iter().any(|pool| pool.output_id == output)
-        {
-            return Err("a screenshot frame is already pending");
-        }
-        self.next_screenshot = Some((output, request_id));
-        Ok(())
-    }
-
-    pub(super) fn cancel_screenshot_frame(&mut self, request_id: u64) {
-        if self
-            .next_screenshot
-            .is_some_and(|(_, pending)| pending == request_id)
-        {
-            self.next_screenshot = None;
-        }
-        for slot in self.pools.iter_mut().flat_map(|pool| &mut pool.slots) {
-            if slot.screenshot_request_id == Some(request_id) {
-                slot.screenshot_request_id = None;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -632,7 +589,7 @@ mod capture_tests {
             dirty_serial: 1,
             lock_frame_token: 0,
             fingerprint_epoch: 0,
-            hardware_cursor: false,
+            cursor: Default::default(),
         };
         broker.begin_transaction();
         assert_eq!(broker.authorize(request, now, None), Some(view.get()));
@@ -725,7 +682,7 @@ mod capture_tests {
             dirty_serial: 1,
             lock_frame_token: 0,
             fingerprint_epoch: 0,
-            hardware_cursor: false,
+            cursor: Default::default(),
         };
         assert_eq!(broker.authorize(request, now, Some(41)), Some(view.get()));
         assert_eq!(
@@ -746,6 +703,45 @@ mod capture_tests {
         assert!(!broker.target_available(output));
         assert_eq!(broker.complete_authorization(42), 1);
         assert!(broker.target_available(output));
+    }
+
+    #[test]
+    fn a_rebuild_draws_the_requests_that_joined_it() {
+        let output = OutputId(7);
+        let view = RenderViewId::for_output(output).unwrap();
+        let size = PixelSize::new(64, 64);
+        let mut broker = OutputBufferBroker::new([OutputPoolDescriptor {
+            output_id: output,
+            render_view_id: view,
+            configuration_generation: 1,
+            size,
+            initial_scanout: 0,
+            framebuffers: &[11, 12, 13],
+        }])
+        .unwrap();
+        let now = Instant::now();
+        let request = OutputFrameRequest {
+            tick: FrameTick {
+                output,
+                sequence: 1,
+                nominal_interval: Duration::from_micros(4167),
+                interval: Duration::from_micros(4167),
+                render_deadline: now,
+                presentation_target: now + Duration::from_micros(4167),
+            },
+            dirty_serial: 1,
+            lock_frame_token: 0,
+            fingerprint_epoch: 0,
+            cursor: Default::default(),
+        };
+        // Request 41 joined rebuild 42, which begins it before itself.
+        assert_eq!(broker.authorize(request, now, Some(41)), Some(view.get()));
+        broker.begin_authorization(41);
+        broker.begin_authorization(42);
+        assert!(broker.acquire(view.get(), size).is_ok());
+        broker.complete_authorization(42);
+        broker.complete_authorization(41);
+        assert!(broker.active_completion_ids.is_empty());
     }
 
     #[test]
@@ -775,7 +771,7 @@ mod capture_tests {
             dirty_serial: 1,
             lock_frame_token: 0,
             fingerprint_epoch: 0,
-            hardware_cursor: false,
+            cursor: Default::default(),
         };
         assert_eq!(broker.authorize(request, now, Some(41)), Some(view.get()));
         broker.begin_authorization(41);
@@ -823,7 +819,7 @@ mod capture_tests {
                 dirty_serial: sequence,
                 lock_frame_token: 0,
                 fingerprint_epoch: 0,
-                hardware_cursor: false,
+                cursor: Default::default(),
             };
             assert_eq!(broker.authorize(request, now, None), Some(view.get()));
             let framebuffer = broker.acquire(view.get(), size).unwrap();

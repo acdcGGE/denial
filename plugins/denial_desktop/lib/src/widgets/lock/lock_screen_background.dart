@@ -1,44 +1,25 @@
 part of 'lock_screen_layer.dart';
 
-class _LockBackdrop extends ConsumerStatefulWidget {
-  const _LockBackdrop({this.output, this.onPainted});
+class _LockBackdrop extends ConsumerWidget {
+  const _LockBackdrop({this.output});
 
   final DisplayOutput? output;
 
-  /// Reports the whole backdrop, blur and dim included, after it or the
-  /// wallpaper inside it repaints.
-  final ValueChanged<RenderRepaintBoundary>? onPainted;
-
   @override
-  ConsumerState<_LockBackdrop> createState() => _LockBackdropState();
-}
-
-class _LockBackdropState extends ConsumerState<_LockBackdrop> {
-  final _boundary = GlobalKey();
-
-  /// The wallpaper repaints within its own boundary, which leaves this one's
-  /// paint untouched.
-  void _wallpaperPainted(RenderRepaintBoundary _) {
-    final boundary = _boundary.currentContext?.findRenderObject();
-    if (boundary is RenderRepaintBoundary) widget.onPainted?.call(boundary);
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(
       shellSettingsProvider.select((value) => value.lockScreen),
     );
-    final output = widget.output;
-    final onPainted = widget.onPainted;
+    final output = this.output;
     final custom = WallpaperResource.fromPersistenceValue(settings.wallpaper);
+    // A phone's wallpaper client, such as a video, shows unblurred over the
+    // captured picture, under the same dim.
+    final client =
+        output == null && ref.watch(mobileWallpaperClientProvider) != null;
     final desktopWallpaper = output == null
-        ? ShellWallpaper(
-            onPainted: onPainted == null ? null : _wallpaperPainted,
-          )
+        ? const ShellWallpaper()
         : ShellOutputWallpaper(output: output);
-    return _PaintedBoundary(
-      key: _boundary,
-      onPainted: onPainted,
+    final backdrop = RepaintBoundary(
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -84,31 +65,23 @@ class _LockBackdropState extends ConsumerState<_LockBackdrop> {
         ],
       ),
     );
-  }
-}
-
-class _PaintedBoundary extends SingleChildRenderObjectWidget {
-  const _PaintedBoundary({super.key, this.onPainted, super.child});
-
-  final ValueChanged<RenderRepaintBoundary>? onPainted;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderPaintedBoundary()..onPainted = onPainted;
-
-  @override
-  void updateRenderObject(BuildContext context, RenderObject renderObject) {
-    (renderObject as _RenderPaintedBoundary).onPainted = onPainted;
-  }
-}
-
-class _RenderPaintedBoundary extends RenderRepaintBoundary {
-  ValueChanged<RenderRepaintBoundary>? onPainted;
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    super.paint(context, offset);
-    onPainted?.call(this);
+    if (!client) {
+      return backdrop;
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        backdrop,
+        const MobileWallpaperClient(),
+        CustomPaint(
+          painter: _LockFillPainter(
+            color: ShellMediaColors.darkness.withValues(
+              alpha: settings.dimAmount,
+            ),
+          ),
+        ),
+      ],
+    );
   }
 }
 
@@ -768,6 +741,10 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
     final settings = ref.watch(
       shellSettingsProvider.select((value) => value.lockScreen),
     );
+    // The cut belongs to the shell's picture, not to a wallpaper client's.
+    if (ref.watch(mobileWallpaperClientProvider) != null) {
+      return const SizedBox.shrink();
+    }
     final outputName = ref.watch(
       sceneDisplayLayoutProvider(ShellPart.of(context))
           .select((layout) => layout?.mainOutput?.name),
@@ -848,16 +825,25 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
   }
 }
 
-/// The phone's notifications under the clock, as many as fit, newest first,
-/// unless the lock screen settings hide them. They slide with the face and
-/// let drags through to the swipe; a tap asks for the PIN, then opens.
+/// The playing media and the phone's notifications under the clock, as many
+/// as fit, newest first. Settings that hide notification content leave the
+/// media card with its player's name and controls only. They slide with the
+/// face and let drags through to the swipe; a tap asks for the PIN, then
+/// opens. The media card's controls work while locked.
 class _LockNotifications extends ConsumerWidget {
-  const _LockNotifications({required this.face, required this.onOpen});
+  const _LockNotifications({
+    required this.face,
+    required this.fade,
+    required this.onOpen,
+  });
 
   /// Where they go: [_MobileFace.notifications].
   final _MobileFace face;
 
-  /// The tapped group's key.
+  /// Out as the always-on picture comes, back as the screen lights.
+  final Animation<double> fade;
+
+  /// The tapped group's key, or [mediaPlayerOpenKey].
   final ValueChanged<String> onOpen;
 
   static const int _shown = 3;
@@ -866,13 +852,18 @@ class _LockNotifications extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(desktopNotificationsProvider);
     final notifications = ref.read(desktopNotificationsProvider.notifier);
-    if (state.lockPreview == NotificationPreviewMode.hidden) {
-      return const SizedBox.shrink();
-    }
+    final hidden = state.lockPreview == NotificationPreviewMode.hidden;
+    final media = ref.watch(
+      mediaPlaybackProvider.select(
+        (playback) => playback.value?.available ?? false,
+      ),
+    );
     // The shade's history: a notification stays after its popup is gone.
     // A stacked group is one card with its app and count.
-    final groups = state.groups.take(_shown).toList(growable: false);
-    if (groups.isEmpty) {
+    final groups = hidden
+        ? const <DesktopNotificationGroup>[]
+        : state.groups.take(_shown).toList(growable: false);
+    if (groups.isEmpty && !media) {
       return const SizedBox.shrink();
     }
     final metrics = MobileUiMetrics.of(context);
@@ -892,6 +883,13 @@ class _LockNotifications extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // The media card sits next to the clock.
+              if (media && !above)
+                _LockMediaCard(
+                  showDetails: !hidden,
+                  fade: fade,
+                  onOpen: () => onOpen(mediaPlayerOpenKey),
+                ),
               for (final group in above ? groups.reversed : groups)
                 Padding(
                   key: ValueKey(group.key),
@@ -901,12 +899,12 @@ class _LockNotifications extends ConsumerWidget {
                     metrics.visual(MobileNotificationCard.horizontalMargin),
                     metrics.visual(MobileNotificationMetrics.rowSpacing),
                   ),
-                  // Swiped toward the start edge, it leaves the history; a
-                  // swipe up still opens the phone.
+                  // Swiped aside, it leaves the history; a swipe up still
+                  // opens the phone.
                   child: Dismissible(
                     key: ValueKey(group.key),
                     direction: group.clearable
-                        ? DismissDirection.endToStart
+                        ? MobileUiMetrics.notificationDismissDirection(context)
                         : DismissDirection.none,
                     confirmDismiss: (_) async {
                       // The controller drops the rows when it can.
@@ -923,12 +921,62 @@ class _LockNotifications extends ConsumerWidget {
                         group: group,
                         interactive: false,
                         previewMode: state.lockPreview,
+                        fade: fade,
                       ),
                     ),
                   ),
                 ),
+              if (media && above)
+                _LockMediaCard(
+                  showDetails: !hidden,
+                  fade: fade,
+                  onOpen: () => onOpen(mediaPlayerOpenKey),
+                ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The playing media on the lock screen. Its own controls take their taps
+/// first; a tap anywhere else asks for the PIN, then opens the player.
+class _LockMediaCard extends ConsumerWidget {
+  const _LockMediaCard({
+    required this.showDetails,
+    required this.fade,
+    required this.onOpen,
+  });
+
+  final bool showDetails;
+  final Animation<double> fade;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final playback = ref.watch(mediaPlaybackProvider).value;
+    if (playback == null || !playback.available) {
+      return const SizedBox.shrink();
+    }
+    final metrics = MobileUiMetrics.of(context);
+    return Padding(
+      key: const ValueKey(mediaPlayerOpenKey),
+      padding: EdgeInsets.fromLTRB(
+        metrics.visual(MobileNotificationCard.horizontalMargin),
+        0,
+        metrics.visual(MobileNotificationCard.horizontalMargin),
+        metrics.visual(MobileNotificationMetrics.rowSpacing),
+      ),
+      child: _LockNotificationPress(
+        onTap: () {
+          ref.read(hapticsServiceProvider).pulse();
+          onOpen();
+        },
+        child: MobileMediaCard(
+          playback: playback,
+          showDetails: showDetails,
+          fade: fade,
         ),
       ),
     );
@@ -970,7 +1018,11 @@ class _LockNotificationPressState extends State<_LockNotificationPress>
     super.dispose();
   }
 
-  void _release() => _press.reverse();
+  // A quick tap releases after the press finishes, when the card may
+  // already be gone with the lock screen.
+  void _release() {
+    if (mounted) _press.reverse();
+  }
 
   @override
   Widget build(BuildContext context) {

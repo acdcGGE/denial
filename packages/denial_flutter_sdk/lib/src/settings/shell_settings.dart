@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'input_deck_settings.dart';
@@ -126,6 +127,8 @@ class ShellAppearanceSettings {
     this.backdropBlurOpacityThreshold = 0.19,
     this.glass = const ShellGlassConfiguration(),
     this.applicationThemingEnabled = true,
+    this.liquidAnimations = true,
+    this.appsRealGlass = true,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -154,6 +157,16 @@ class ShellAppearanceSettings {
   final double backdropBlurOpacityThreshold;
   final ShellGlassConfiguration glass;
   final bool applicationThemingEnabled;
+
+  /// Whether the shell's liquid controls move (`docs/LIQUID_MOTION.md`). Off,
+  /// they settle at once, as with reduced motion.
+  final bool liquidAnimations;
+
+  /// Whether translucent apps on a phone, in front and in recents, show
+  /// their glass or blur live over the scene, a moving wallpaper included,
+  /// instead of over a frost taken once (`appearance.appsRealGlass`). On by
+  /// default.
+  final bool appsRealGlass;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
@@ -181,6 +194,8 @@ class ShellAppearanceSettings {
     double? backdropBlurOpacityThreshold,
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
+    bool? liquidAnimations,
+    bool? appsRealGlass,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
@@ -208,6 +223,8 @@ class ShellAppearanceSettings {
       glass: glass ?? this.glass,
       applicationThemingEnabled:
           applicationThemingEnabled ?? this.applicationThemingEnabled,
+      liquidAnimations: liquidAnimations ?? this.liquidAnimations,
+      appsRealGlass: appsRealGlass ?? this.appsRealGlass,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
@@ -237,6 +254,8 @@ class ShellAppearanceSettings {
         other.backdropBlurOpacityThreshold == backdropBlurOpacityThreshold &&
         other.glass == glass &&
         other.applicationThemingEnabled == applicationThemingEnabled &&
+        other.liquidAnimations == liquidAnimations &&
+        other.appsRealGlass == appsRealGlass &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
@@ -260,7 +279,7 @@ class ShellAppearanceSettings {
     backdropBlurLevel,
     backdropBlurOpacityThreshold,
     glass,
-    applicationThemingEnabled,
+    Object.hash(applicationThemingEnabled, liquidAnimations, appsRealGlass),
     focusedWindowBorderEnabled,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
@@ -273,6 +292,17 @@ class ShellAppearanceSettings {
   );
 }
 
+/// How the phone's notification and quick settings shade comes down.
+enum MobileShadeStyle {
+  /// The shade's glass fades in over the whole screen while its contents
+  /// slide a little.
+  fade,
+
+  /// One sheet of glass, holding the same contents, slides down under the
+  /// finger until it covers the screen to the bottom.
+  sheet,
+}
+
 @immutable
 class ShellAnimationSettings {
   const ShellAnimationSettings({
@@ -280,6 +310,7 @@ class ShellAnimationSettings {
     this.durationScale = 1,
     this.panelTravel = 32,
     this.animateLockScreen = true,
+    this.shadeStyle = MobileShadeStyle.sheet,
   });
 
   final DesktopWindowCloseEffect windowCloseEffect;
@@ -287,17 +318,22 @@ class ShellAnimationSettings {
   final double panelTravel;
   final bool animateLockScreen;
 
+  /// The phone shade's motion (`animations.shadeStyle`).
+  final MobileShadeStyle shadeStyle;
+
   ShellAnimationSettings copyWith({
     DesktopWindowCloseEffect? windowCloseEffect,
     double? durationScale,
     double? panelTravel,
     bool? animateLockScreen,
+    MobileShadeStyle? shadeStyle,
   }) {
     return ShellAnimationSettings(
       windowCloseEffect: windowCloseEffect ?? this.windowCloseEffect,
       durationScale: durationScale ?? this.durationScale,
       panelTravel: panelTravel ?? this.panelTravel,
       animateLockScreen: animateLockScreen ?? this.animateLockScreen,
+      shadeStyle: shadeStyle ?? this.shadeStyle,
     );
   }
 
@@ -307,7 +343,8 @@ class ShellAnimationSettings {
         other.windowCloseEffect == windowCloseEffect &&
         other.durationScale == durationScale &&
         other.panelTravel == panelTravel &&
-        other.animateLockScreen == animateLockScreen;
+        other.animateLockScreen == animateLockScreen &&
+        other.shadeStyle == shadeStyle;
   }
 
   @override
@@ -316,6 +353,7 @@ class ShellAnimationSettings {
     durationScale,
     panelTravel,
     animateLockScreen,
+    shadeStyle,
   );
 }
 
@@ -659,7 +697,7 @@ class ShellLockScreenSettings {
 class ShellPowerSettings {
   const ShellPowerSettings({
     this.powerButtonAction = PowerButtonAction.powerOff,
-    this.powerButtonLongPressAction = PowerButtonLongPressAction.nothing,
+    this.powerButtonLongPressAction = PowerButtonLongPressAction.powerMenu,
     this.idleLockEnabled = true,
     this.idleLockTimeoutSeconds = 16 * 60,
     this.idleDpmsEnabled = true,
@@ -667,6 +705,8 @@ class ShellPowerSettings {
     this.idleSuspendEnabled = false,
     this.idleSuspendTimeoutSeconds = 30 * 60,
     this.suspendMode = SuspendMode.deep,
+    this.idleSleep = IdleSleep.suspend,
+    this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
   });
 
@@ -689,6 +729,13 @@ class ShellPowerSettings {
   final int idleSuspendTimeoutSeconds;
   final SuspendMode suspendMode;
 
+  /// What the idle sleep timeout puts the system into.
+  final IdleSleep idleSleep;
+
+  /// Display-off and sleep while a computer with a battery runs on it. Each
+  /// value left unset follows the plugged-in one.
+  final ShellBatteryIdleSettings onBattery;
+
   /// On a phone, seconds a dark screen stays unlocked, by the power button
   /// or the idle timeout; 0 locks with the screen. `idleLockEnabled` turns
   /// locking on or off there, and the idle lock timeout has no say.
@@ -704,6 +751,8 @@ class ShellPowerSettings {
     bool? idleSuspendEnabled,
     int? idleSuspendTimeoutSeconds,
     SuspendMode? suspendMode,
+    IdleSleep? idleSleep,
+    ShellBatteryIdleSettings? onBattery,
     int? screenOffLockDelaySeconds,
   }) {
     return ShellPowerSettings(
@@ -720,6 +769,8 @@ class ShellPowerSettings {
       idleSuspendTimeoutSeconds:
           idleSuspendTimeoutSeconds ?? this.idleSuspendTimeoutSeconds,
       suspendMode: suspendMode ?? this.suspendMode,
+      idleSleep: idleSleep ?? this.idleSleep,
+      onBattery: onBattery ?? this.onBattery,
       screenOffLockDelaySeconds:
           screenOffLockDelaySeconds ?? this.screenOffLockDelaySeconds,
     );
@@ -737,6 +788,8 @@ class ShellPowerSettings {
         other.idleSuspendEnabled == idleSuspendEnabled &&
         other.idleSuspendTimeoutSeconds == idleSuspendTimeoutSeconds &&
         other.suspendMode == suspendMode &&
+        other.idleSleep == idleSleep &&
+        other.onBattery == onBattery &&
         other.screenOffLockDelaySeconds == screenOffLockDelaySeconds;
   }
 
@@ -751,8 +804,118 @@ class ShellPowerSettings {
     idleSuspendEnabled,
     idleSuspendTimeoutSeconds,
     suspendMode,
+    idleSleep,
+    onBattery,
     screenOffLockDelaySeconds,
   );
+
+  /// The idle timeouts that apply now: the battery ones while a computer
+  /// with a battery runs on it, the plugged-in ones otherwise.
+  ShellIdleTimeouts idleTimeouts({required bool onBattery}) {
+    final battery = this.onBattery;
+    final dpmsSeconds = onBattery
+        ? battery.idleDpmsTimeoutSeconds ?? idleDpmsTimeoutSeconds
+        : idleDpmsTimeoutSeconds;
+    // Sleep never comes before the screen goes off, and the lock never
+    // after the sleep, as for the plugged-in values.
+    final suspendSeconds = math.max(
+      onBattery
+          ? battery.idleSuspendTimeoutSeconds ?? idleSuspendTimeoutSeconds
+          : idleSuspendTimeoutSeconds,
+      dpmsSeconds,
+    );
+    return ShellIdleTimeouts(
+      dpmsEnabled: onBattery
+          ? battery.idleDpmsEnabled ?? idleDpmsEnabled
+          : idleDpmsEnabled,
+      dpmsTimeoutSeconds: dpmsSeconds,
+      suspendEnabled: onBattery
+          ? battery.idleSuspendEnabled ?? idleSuspendEnabled
+          : idleSuspendEnabled,
+      suspendTimeoutSeconds: suspendSeconds,
+      lockTimeoutSeconds: math.min(idleLockTimeoutSeconds, suspendSeconds),
+    );
+  }
+}
+
+/// Battery overrides for the idle display-off and sleep. A null value
+/// follows the plugged-in setting, so nothing changes until one is set.
+@immutable
+class ShellBatteryIdleSettings {
+  const ShellBatteryIdleSettings({
+    this.idleDpmsEnabled,
+    this.idleDpmsTimeoutSeconds,
+    this.idleSuspendEnabled,
+    this.idleSuspendTimeoutSeconds,
+  });
+
+  factory ShellBatteryIdleSettings.fromJson(Object? json) {
+    final map = _map(json);
+    int? seconds(Object? value) => value is int
+        ? value
+              .clamp(
+                ShellPowerSettings.minimumIdleTimeoutSeconds,
+                ShellPowerSettings.maximumIdleTimeoutSeconds,
+              )
+              .toInt()
+        : null;
+    return ShellBatteryIdleSettings(
+      idleDpmsEnabled: map['idleDpmsEnabled'] is bool
+          ? map['idleDpmsEnabled'] as bool
+          : null,
+      idleDpmsTimeoutSeconds: seconds(map['idleDpmsTimeoutSeconds']),
+      idleSuspendEnabled: map['idleSuspendEnabled'] is bool
+          ? map['idleSuspendEnabled'] as bool
+          : null,
+      idleSuspendTimeoutSeconds: seconds(map['idleSuspendTimeoutSeconds']),
+    );
+  }
+
+  final bool? idleDpmsEnabled;
+  final int? idleDpmsTimeoutSeconds;
+  final bool? idleSuspendEnabled;
+  final int? idleSuspendTimeoutSeconds;
+
+  Map<String, Object> toJson() => <String, Object>{
+    'idleDpmsEnabled': ?idleDpmsEnabled,
+    'idleDpmsTimeoutSeconds': ?idleDpmsTimeoutSeconds,
+    'idleSuspendEnabled': ?idleSuspendEnabled,
+    'idleSuspendTimeoutSeconds': ?idleSuspendTimeoutSeconds,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ShellBatteryIdleSettings &&
+      other.idleDpmsEnabled == idleDpmsEnabled &&
+      other.idleDpmsTimeoutSeconds == idleDpmsTimeoutSeconds &&
+      other.idleSuspendEnabled == idleSuspendEnabled &&
+      other.idleSuspendTimeoutSeconds == idleSuspendTimeoutSeconds;
+
+  @override
+  int get hashCode => Object.hash(
+    idleDpmsEnabled,
+    idleDpmsTimeoutSeconds,
+    idleSuspendEnabled,
+    idleSuspendTimeoutSeconds,
+  );
+}
+
+/// The idle display-off, sleep and lock timeouts that apply now.
+@immutable
+class ShellIdleTimeouts {
+  const ShellIdleTimeouts({
+    required this.dpmsEnabled,
+    required this.dpmsTimeoutSeconds,
+    required this.suspendEnabled,
+    required this.suspendTimeoutSeconds,
+    required this.lockTimeoutSeconds,
+  });
+
+  final bool dpmsEnabled;
+  final int dpmsTimeoutSeconds;
+  final bool suspendEnabled;
+  final int suspendTimeoutSeconds;
+  final int lockTimeoutSeconds;
 }
 
 const int applicationEnvironmentMaximumNameBytes = 256;
@@ -797,7 +960,7 @@ class ShellNotificationSettings {
   const ShellNotificationSettings({
     this.doNotDisturb = false,
     this.lockPreview = NotificationPreviewMode.full,
-    this.wakeScreen = true,
+    this.wakeScreen = false,
   });
 
   /// Holds back popups, sound and vibration; critical ones still show.
@@ -806,7 +969,7 @@ class ShellNotificationSettings {
   /// What the lock screen shows of them.
   final NotificationPreviewMode lockPreview;
 
-  /// A notification that pops up also turns the screen on.
+  /// A notification that pops up also turns the screen on. Off by default.
   final bool wakeScreen;
 
   ShellNotificationSettings copyWith({
@@ -1246,6 +1409,12 @@ class ShellSettings {
         section['applicationThemingEnabled'] =
             appearance.applicationThemingEnabled;
       }
+      if (appearance.liquidAnimations != before.liquidAnimations) {
+        section['liquidAnimations'] = appearance.liquidAnimations;
+      }
+      if (appearance.appsRealGlass != before.appsRealGlass) {
+        section['appsRealGlass'] = appearance.appsRealGlass;
+      }
       if (appearance.glass != before.glass) {
         section['glass'] = appearance.glass.toJson();
       }
@@ -1375,6 +1544,9 @@ class ShellSettings {
       if (animations.animateLockScreen != before.animateLockScreen) {
         section['animateLockScreen'] = animations.animateLockScreen;
       }
+      if (animations.shadeStyle != before.shadeStyle) {
+        section['shadeStyle'] = animations.shadeStyle.name;
+      }
       patch['animations'] = section;
     }
 
@@ -1452,6 +1624,12 @@ class ShellSettings {
       if (power.suspendMode != before.suspendMode) {
         section['suspendMode'] = power.suspendMode.name;
       }
+      if (power.idleSleep != before.idleSleep) {
+        section['idleSleep'] = power.idleSleep.name;
+      }
+      if (power.onBattery != before.onBattery) {
+        section['onBattery'] = power.onBattery.toJson();
+      }
       if (power.screenOffLockDelaySeconds != before.screenOffLockDelaySeconds) {
         section['screenOffLockDelaySeconds'] = power.screenOffLockDelaySeconds;
       }
@@ -1502,6 +1680,8 @@ class ShellSettings {
             appearance.backdropBlurOpacityThreshold,
         'glass': appearance.glass.toJson(),
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
+        'liquidAnimations': appearance.liquidAnimations,
+        'appsRealGlass': appearance.appsRealGlass,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
         'unfocusedWindowOpacity': appearance.unfocusedWindowOpacity,
@@ -1542,6 +1722,7 @@ class ShellSettings {
         'durationScale': animations.durationScale,
         'panelTravel': animations.panelTravel,
         'animateLockScreen': animations.animateLockScreen,
+        'shadeStyle': animations.shadeStyle.name,
       },
       'lockScreen': <String, Object>{
         'useSystemWallpaper': lockScreen.useSystemWallpaper,
@@ -1567,6 +1748,8 @@ class ShellSettings {
         'idleSuspendEnabled': power.idleSuspendEnabled,
         'idleSuspendTimeoutSeconds': power.idleSuspendTimeoutSeconds,
         'suspendMode': power.suspendMode.name,
+        'idleSleep': power.idleSleep.name,
+        'onBattery': power.onBattery.toJson(),
         'screenOffLockDelaySeconds': power.screenOffLockDelaySeconds,
       },
       'notifications': notifications.toJson(),
@@ -1720,6 +1903,12 @@ class ShellSettings {
             appearanceJson['applicationThemingEnabled'] is bool
             ? appearanceJson['applicationThemingEnabled'] as bool
             : defaults.appearance.applicationThemingEnabled,
+        liquidAnimations: appearanceJson['liquidAnimations'] is bool
+            ? appearanceJson['liquidAnimations'] as bool
+            : defaults.appearance.liquidAnimations,
+        appsRealGlass: appearanceJson['appsRealGlass'] is bool
+            ? appearanceJson['appsRealGlass'] as bool
+            : defaults.appearance.appsRealGlass,
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
@@ -1876,6 +2065,11 @@ class ShellSettings {
         animateLockScreen: animationsJson['animateLockScreen'] is bool
             ? animationsJson['animateLockScreen'] as bool
             : defaults.animations.animateLockScreen,
+        shadeStyle: _enumValue(
+          MobileShadeStyle.values,
+          animationsJson['shadeStyle'],
+          defaults.animations.shadeStyle,
+        ),
       ),
       lockScreen: ShellLockScreenSettings(
         useSystemWallpaper: lockJson['useSystemWallpaper'] is bool
@@ -1965,6 +2159,12 @@ class ShellSettings {
           powerJson['suspendMode'],
           defaults.power.suspendMode,
         ),
+        idleSleep: _enumValue(
+          IdleSleep.values,
+          powerJson['idleSleep'],
+          defaults.power.idleSleep,
+        ),
+        onBattery: ShellBatteryIdleSettings.fromJson(powerJson['onBattery']),
         screenOffLockDelaySeconds: _integer(
           powerJson['screenOffLockDelaySeconds'],
           defaults.power.screenOffLockDelaySeconds,

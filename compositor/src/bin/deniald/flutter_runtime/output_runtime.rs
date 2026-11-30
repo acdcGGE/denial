@@ -234,6 +234,28 @@ impl FlutterRuntime {
         })
     }
 
+    /// Whether the engine reports where the shell scene changed.
+    pub fn reports_scene_changes(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.engine().reports_scene_changes())
+    }
+
+    /// Hands over each output whose draw changed the shell scene, with when.
+    pub fn take_scene_changes(&mut self, mut changed: impl FnMut(OutputId, Instant)) {
+        self.handler
+            .take_scene_changes(&mut self.scene_change_scratch);
+        for (view_id, at) in self.scene_change_scratch.drain(..) {
+            if let Some(output) = self
+                .render_outputs
+                .iter()
+                .find(|output| output.render_view_id.get() == view_id)
+            {
+                changed(output.output_id, at);
+            }
+        }
+    }
+
     pub fn has_output_updates(&self) -> bool {
         !self.pending_output_updates.is_empty()
     }
@@ -340,28 +362,6 @@ impl FlutterRuntime {
         self.handler.output_target_available(output)
     }
 
-    pub fn arm_screenshot_frame(
-        &mut self,
-        output: OutputId,
-        request_id: u64,
-    ) -> Result<(), Box<dyn Error>> {
-        if request_id == 0 || self.pending_screenshot_frame.is_some() {
-            return Err("a screenshot frame is already armed".into());
-        }
-        self.pending_screenshot_frame = Some((output, request_id));
-        Ok(())
-    }
-
-    pub fn cancel_screenshot_frame(&mut self, request_id: u64) {
-        if self
-            .pending_screenshot_frame
-            .is_some_and(|(_, pending)| pending == request_id)
-        {
-            self.pending_screenshot_frame = None;
-        }
-        self.handler.cancel_screenshot_frame(request_id);
-    }
-
     pub(super) fn collect_external_texture_updates(&mut self) {
         self.handler.advance_all_external_texture_sources(
             self.frame_interval,
@@ -401,7 +401,7 @@ impl FlutterRuntime {
 
         let mut tagged_requests = requests.to_vec();
         for request in &mut tagged_requests {
-            request.hardware_cursor = self.cursor_scene.plane_output == Some(request.tick.output);
+            request.cursor = self.frame_cursor(request.tick.output);
             request.fingerprint_epoch = self.fingerprint_scene.render_epoch(request.tick.output);
         }
         let completion_id = self
@@ -485,31 +485,6 @@ impl FlutterRuntime {
             None
         };
 
-        let tagged_screenshot = self.pending_screenshot_frame.and_then(|pending| {
-            self.render_outputs
-                .iter()
-                .find(|output| output.output_id == pending.0)
-                .filter(|output| {
-                    self.render_view_scratch
-                        .contains(&output.render_view_id.get())
-                })
-                .map(|_| pending)
-        });
-        if let Some((output, request_id)) = tagged_screenshot {
-            if let Err(error) = self
-                .handler
-                .tag_next_frame_for_screenshot(output, request_id)
-            {
-                if let Some(baton) = baton {
-                    self.handler.restore_vsync(baton);
-                }
-                self.handler
-                    .cancel_output_authorizations(&self.render_view_scratch);
-                return Err(error.into());
-            }
-            self.pending_screenshot_frame = None;
-        }
-
         let engine = self
             .host
             .as_ref()
@@ -531,10 +506,7 @@ impl FlutterRuntime {
         let mut texture_damage = self
             .handler
             .take_external_texture_damage(&self.render_texture_scratch);
-        let cursor_placement = self
-            .cursor_scene
-            .placement
-            .filter(|_| self.cursor_scene.plane_output.is_none());
+        let cursor_placement = self.cursor_scene.scene_placement();
         let cursor_snapshot = cursor_placement.and_then(|_| {
             let refresh = self
                 .render_texture_scratch
@@ -605,10 +577,6 @@ impl FlutterRuntime {
             if let Some(baton) = baton {
                 self.handler.restore_vsync(baton);
             }
-            if let Some((output, request_id)) = tagged_screenshot {
-                self.handler.cancel_screenshot_frame(request_id);
-                self.pending_screenshot_frame = Some((output, request_id));
-            }
             self.handler
                 .cancel_output_authorizations(&self.render_view_scratch);
             return Err(error.into());
@@ -618,10 +586,6 @@ impl FlutterRuntime {
             && let Err(error) = engine.on_vsync(baton, frame_start_nanos, frame_target_nanos)
         {
             self.handler.restore_vsync(baton);
-            if let Some((output, request_id)) = tagged_screenshot {
-                self.handler.cancel_screenshot_frame(request_id);
-                self.pending_screenshot_frame = Some((output, request_id));
-            }
             self.handler
                 .cancel_output_authorizations(&self.render_view_scratch);
             return Err(error.into());

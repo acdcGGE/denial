@@ -80,6 +80,8 @@ pub(super) struct RuntimeState {
     #[cfg(feature = "flutter")]
     pub(super) wifi_power_save: wifi_power_save::WifiPowerSave,
     #[cfg(feature = "flutter")]
+    pub(super) charge_hold: charge_hold::ChargeHold,
+    #[cfg(feature = "flutter")]
     pub(super) lights: lights::Lights,
     pub(super) pending: HashSet<crtc::Handle>,
     pub(super) completed_page_flips: VecDeque<PageFlipCompletion>,
@@ -87,6 +89,7 @@ pub(super) struct RuntimeState {
     pub(super) scanout_rebased: bool,
     pub(super) error: Option<String>,
     pub(super) lifecycle: LifecycleState,
+    pub(super) session_end: session_end::SessionEnd,
     pub(super) native_escape_shortcut: NativeEscapeShortcut,
     pub(super) topology_dirty: bool,
     pub(super) output_power_requests: BTreeMap<OutputId, bool>,
@@ -224,6 +227,7 @@ impl RuntimeState {
                 self.kms_reconfigure_requested = true;
                 self.topology_dirty = true;
             }
+            ControlEvent::ReapplyGamma => self.gamma_reapply_requested = true,
             ControlEvent::OpenColorTuning => {
                 if !self
                     .plugin_actions

@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use denial_core::topology::{OutputId, OutputTransform, PixelRect, PixelSize, RenderViewId};
@@ -12,7 +12,7 @@ use smithay::reexports::calloop::ping::Ping;
 use tracing::{info, warn};
 
 use super::flutter_runtime::{FlutterRuntime, ReadyOutputFrame};
-use super::frame_scheduler::{FrameTick, OutputFrameRequest};
+use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
 use super::kms_state::{OutputSwapchains, Scanout};
 use super::{
@@ -68,7 +68,6 @@ struct OutputFrame {
     delivery: Option<DeliveryFrame>,
     index: usize,
     capture_revision: u64,
-    screenshot_request_id: Option<u64>,
     request: OutputFrameRequest,
     submitted_at: Instant,
     feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
@@ -97,9 +96,6 @@ impl ProductionEstimate {
 }
 
 fn ready_target_elapsed(frame: &OutputFrame, presented_at: Instant) -> bool {
-    if frame.screenshot_request_id.is_some() {
-        return false;
-    }
     let tolerance = ELAPSED_READY_TARGET_TOLERANCE.min(frame.request.tick.interval / 4);
     frame
         .request
@@ -421,7 +417,8 @@ struct OutputPipeline {
     output_id: OutputId,
     scanout_index: usize,
     scanning: usize,
-    scanning_screenshot_request_id: Option<u64>,
+    /// Where the frame on screen shows the cursor.
+    scanning_cursor: FrameCursor,
     frames: OutputPipelineFrames,
     powering_off: bool,
     wake_modeset: Option<WakeModeset>,
@@ -433,6 +430,39 @@ struct OutputPipeline {
     /// Variable refresh: the panel waits for each frame, so there is no
     /// fixed edge for a late frame to miss.
     vrr: bool,
+    /// On a variable refresh output, how long the panel may go without a new
+    /// frame before Denial shows the current one again (`refresh_idle_vrr`).
+    vrr_hold: Option<Duration>,
+    /// When KMS last showed a frame here: a presented frame or an idle refresh.
+    last_scanout_at: Instant,
+}
+
+/// Room before the panel's longest wait, for the refresh to reach KMS.
+const VRR_HOLD_MARGIN: Duration = Duration::from_millis(2);
+/// The minimum assumed for a panel whose EDID states none.
+const VRR_FALLBACK_MINIMUM_HZ: u32 = 60;
+
+/// A variable refresh panel that waits past its minimum rate falls into the
+/// driver's low frame rate compensation, which repeats frames on its own
+/// schedule; the first frames after the wait then miss a refresh. Showing
+/// the current frame again just inside the minimum keeps the panel in range.
+fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
+    if !scanout.output.vrr_enabled {
+        return None;
+    }
+    let edid = crate::output_color::minimum_refresh(scanout.surface.device_fd(), scanout.output.id);
+    let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ).max(1);
+    let hold = Duration::from_secs(1)
+        .div_f64(f64::from(minimum))
+        .saturating_sub(VRR_HOLD_MARGIN);
+    info!(
+        output = scanout.output.name,
+        minimum_hz = minimum,
+        from_edid = edid.is_some(),
+        hold_ms = hold.as_secs_f64() * 1000.,
+        "variable refresh output repeats its frame while idle"
+    );
+    Some(hold)
 }
 
 impl OutputPipeline {
@@ -446,36 +476,15 @@ impl OutputPipeline {
     fn renders_ahead(&self) -> bool {
         !self.vrr
             && self.frames.ready.as_ref().is_some_and(|ready| {
-                ready.screenshot_request_id.is_none()
-                    && !self.production.reaches_next_edge(
-                        ready.request.tick.interval,
-                        kms_submit_lead(self.blanking, ready.request.tick.nominal_interval),
-                    )
+                !self.production.reaches_next_edge(
+                    ready.request.tick.interval,
+                    kms_submit_lead(self.blanking, ready.request.tick.nominal_interval),
+                )
             })
     }
 }
 
-/// An output renders its next frame while the previous one is still on the
-/// GPU, once frames take longer than a refresh allows. Frames that fit a
-/// refresh and VRR outputs are unaffected. DENIAL_RENDER_AHEAD=0 turns it
-/// off: a frame then starts only after the previous one has left for KMS.
-pub(super) fn render_ahead() -> bool {
-    static RENDER_AHEAD: OnceLock<bool> = OnceLock::new();
-    *RENDER_AHEAD
-        .get_or_init(|| render_ahead_enabled(std::env::var("DENIAL_RENDER_AHEAD").as_deref()))
-}
-
-fn render_ahead_enabled(value: Result<&str, &std::env::VarError>) -> bool {
-    match value {
-        Err(std::env::VarError::NotPresent) => true,
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => {
-            warn!("DENIAL_RENDER_AHEAD must be 0 or 1; rendering ahead disabled");
-            false
-        }
-    }
-}
+use super::kms_state::render_ahead;
 
 #[derive(Debug)]
 struct WakeModeset {
@@ -553,6 +562,51 @@ struct OutputSchedulerAudit {
     target_to_presentation_by_output: Vec<AuditLatency>,
     deadline_to_presentation_by_output: Vec<AuditLatency>,
     presentation_interval_by_output: Vec<AuditLatency>,
+    /// Frames shown a refresh or more after their target, per output, and the
+    /// latest of them with the moment each stage finished.
+    late_frames_by_output: Vec<u64>,
+    worst_late_frame_by_output: Vec<Option<LateFrame>>,
+}
+
+/// One frame that reached the panel at least half a refresh after its
+/// target. Each stage is the time it finished, in microseconds relative to
+/// the target: negative is early.
+#[derive(Clone, Copy, Debug)]
+struct LateFrame {
+    late_us: i64,
+    interval_us: i64,
+    render_deadline_us: i64,
+    ready_us: Option<i64>,
+    gpu_done_us: Option<i64>,
+    submitted_us: Option<i64>,
+}
+
+impl LateFrame {
+    /// The first stage past its limit: Flutter past its render deadline, the
+    /// GPU or the submission past the target. Otherwise everything was in
+    /// time and the panel latched the frame an edge later.
+    fn slow_stage(&self) -> &'static str {
+        if self
+            .ready_us
+            .is_some_and(|ready| ready > self.render_deadline_us)
+        {
+            "flutter"
+        } else if self.gpu_done_us.is_some_and(|done| done > 0) {
+            "gpu"
+        } else if self.submitted_us.is_some_and(|submitted| submitted > 0) {
+            "compositor"
+        } else {
+            "display"
+        }
+    }
+}
+
+fn relative_us(time: Instant, origin: Instant) -> i64 {
+    if time >= origin {
+        i64::try_from(time.duration_since(origin).as_micros()).unwrap_or(i64::MAX)
+    } else {
+        -i64::try_from(origin.duration_since(time).as_micros()).unwrap_or(i64::MAX)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -665,6 +719,8 @@ impl OutputSchedulerAudit {
             presentation_interval_by_output: std::iter::repeat_with(AuditLatency::default)
                 .take(output_count)
                 .collect(),
+            late_frames_by_output: vec![0; output_count],
+            worst_late_frame_by_output: vec![None; output_count],
         }
     }
 
@@ -777,12 +833,14 @@ impl OutputSchedulerAudit {
     fn record_presentation(
         &mut self,
         output_index: usize,
+        buffer_index: Option<usize>,
         observed_at: Instant,
-        render_deadline: Instant,
-        presentation_target: Instant,
+        tick: &FrameTick,
         sequence: Option<u64>,
         physical_timestamp: bool,
     ) {
+        let render_deadline = tick.render_deadline;
+        let presentation_target = tick.presentation_target;
         self.maybe_report();
         self.presentations = self.presentations.saturating_add(1);
         let delivered_at = Instant::now();
@@ -793,6 +851,7 @@ impl OutputSchedulerAudit {
             }
         }
         if physical_timestamp {
+            self.record_lateness(output_index, buffer_index, observed_at, tick);
             self.physical_presentations += 1;
             self.presentation_delivery
                 .record(delivered_at.saturating_duration_since(observed_at));
@@ -861,6 +920,76 @@ impl OutputSchedulerAudit {
             }
         }
         *last_sequence = Some(sequence);
+    }
+
+    fn record_lateness(
+        &mut self,
+        output_index: usize,
+        buffer_index: Option<usize>,
+        observed_at: Instant,
+        tick: &FrameTick,
+    ) {
+        let target = tick.presentation_target;
+        let late_us = relative_us(observed_at, target);
+        let interval_us = i64::try_from(tick.nominal_interval.as_micros()).unwrap_or(i64::MAX);
+        if late_us < interval_us / 2 {
+            return;
+        }
+        let stage = |times: &[Option<Instant>]| {
+            buffer_index
+                .and_then(|index| times.get(index).copied().flatten())
+                .map(|time| relative_us(time, target))
+        };
+        let frame = LateFrame {
+            late_us,
+            interval_us,
+            render_deadline_us: relative_us(tick.render_deadline, target),
+            ready_us: stage(&self.ready_published_at),
+            gpu_done_us: stage(&self.fence_signaled_at),
+            submitted_us: self
+                .submitted_at
+                .get(output_index)
+                .copied()
+                .flatten()
+                .map(|time| relative_us(time, target)),
+        };
+        if let Some(count) = self.late_frames_by_output.get_mut(output_index) {
+            *count = count.saturating_add(1);
+        }
+        if let Some(worst) = self.worst_late_frame_by_output.get_mut(output_index)
+            && worst.is_none_or(|worst| frame.late_us > worst.late_us)
+        {
+            *worst = Some(frame);
+        }
+    }
+
+    /// Names the stage that made frames late, once per output and interval.
+    fn report_late_frames(&self, interval: Duration) {
+        let microseconds =
+            |value: Option<i64>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+        for (index, output) in self.output_ids.iter().enumerate() {
+            let (Some(&count), Some(Some(worst))) = (
+                self.late_frames_by_output.get(index),
+                self.worst_late_frame_by_output.get(index),
+            ) else {
+                continue;
+            };
+            warn!(
+                target: "deniald::render_audit",
+                source = "late_frames",
+                output = output.0,
+                interval_ms = interval.as_millis(),
+                late_frames = count,
+                slow_stage = worst.slow_stage(),
+                worst_late_us = worst.late_us,
+                refresh_us = worst.interval_us,
+                render_deadline_us = worst.render_deadline_us,
+                flutter_ready_us = %microseconds(worst.ready_us),
+                gpu_done_us = %microseconds(worst.gpu_done_us),
+                submitted_us = %microseconds(worst.submitted_us),
+                "frames reached the panel a refresh late; stage times are relative to the frame's target"
+            );
+        }
     }
 
     fn per_output_timing_description(&self) -> String {
@@ -1014,6 +1143,7 @@ impl OutputSchedulerAudit {
             deadline_to_presentation_max_us = deadline_to_presentation.max_us,
             "Denial/Volition output scheduler audit"
         );
+        self.report_late_frames(elapsed);
 
         self.interval_started = Instant::now();
         self.ready_published = 0;
@@ -1032,6 +1162,8 @@ impl OutputSchedulerAudit {
         self.stale_ready_drops = 0;
         self.late_successors = 0;
         self.missed_vblanks_by_output.fill(0);
+        self.late_frames_by_output.fill(0);
+        self.worst_late_frame_by_output.fill(None);
         self.ready_to_fence = AuditLatency::default();
         self.fence_to_submit = AuditLatency::default();
         self.ready_to_submit = AuditLatency::default();
@@ -1082,31 +1214,53 @@ pub(super) struct OutputScheduler {
 }
 
 impl OutputScheduler {
+    /// Shows the cursor on the cursor plane of every output it touches, or on
+    /// none: the scene draws it everywhere or nowhere. Across a seam each
+    /// output places the same image partly beyond its edge.
+    ///
+    /// Captures decide the rest. One that wants the cursor gets it drawn into
+    /// the image. One that wants none takes a plane frame as it is; without a
+    /// plane, the scene holds the cursor back until it has been served.
     pub(super) fn sync_cursor(
         &mut self,
         runtime: &mut FlutterRuntime,
         pools: &OutputSwapchains,
         events: &RuntimeState,
-        capture: bool,
+        demand: &CaptureCursorDemand,
     ) {
-        let sprite = runtime.plane_cursor();
-        let mut selected = None;
+        let sprites = runtime.plane_cursors();
+        let eligible = |pipe: &OutputPipeline| {
+            let id = pipe.output_id;
+            pipe.cursor.is_some()
+                && !pipe.powering_off
+                && pipe.wake_modeset.is_none()
+                && !demand.wants_cursor(id)
+                && !events.fingerprint.exclusive_for(id)
+                && crate::output_color::hdr_output(id).is_none()
+        };
+        let all_eligible = !sprites.is_empty()
+            && sprites.iter().all(|sprite| {
+                self.pipelines
+                    .iter()
+                    .find(|pipe| pipe.output_id == sprite.output)
+                    .is_some_and(eligible)
+            });
+        let look = crate::output_color::desktop_lut().map(|lut| hardware_cursor::CursorLook {
+            generation: crate::output_color::desktop_lut_generation(),
+            lut,
+        });
+        let mut selected = Vec::new();
+        let mut complete = all_eligible;
         for pipe in &mut self.pipelines {
+            let id = pipe.output_id;
             let Some(plane) = pipe.cursor.as_mut() else {
                 continue;
             };
-            let id = pipe.output_id;
+            let wanted = sprites
+                .iter()
+                .find(|sprite| sprite.output == id)
+                .filter(|_| all_eligible);
             let pool = pools.for_output(id);
-            let wanted = sprite.as_ref().filter(|s| {
-                s.output == id
-                    && !pipe.powering_off
-                    && pipe.wake_modeset.is_none()
-                    && !capture
-                    && !events.fingerprint.exclusive_for(id)
-                    && !events.frontend().needs_composited_cursor(id)
-                    && crate::output_color::hdr_output(id).is_none()
-                    && !crate::output_color::desktop_look_present()
-            });
             let gamut = pool
                 .and_then(|pool| {
                     pool.plane_color
@@ -1115,22 +1269,142 @@ impl OutputScheduler {
                         .or_else(|| pool.color.map(|c| c.matrix))
                 })
                 .filter(|_| crate::output_color::correction_enabled());
-            if plane.select(wanted, gamut) {
-                selected = Some(id)
+            if plane.select(wanted, gamut, look.as_ref()) {
+                selected.push(id);
+            } else if wanted.is_some() {
+                complete = false;
             }
         }
-        runtime.select_cursor_plane(selected);
+        if !complete {
+            // One output cannot show its part: the scene draws the cursor.
+            for pipe in &mut self.pipelines {
+                if selected.contains(&pipe.output_id)
+                    && let Some(plane) = pipe.cursor.as_mut()
+                {
+                    plane.select(None, None, None);
+                }
+            }
+            selected.clear();
+        }
+        let withhold = selected.is_empty() && {
+            let touched = runtime.cursor_outputs();
+            touched.iter().any(|id| demand.wants_none(*id))
+                && !touched.iter().any(|id| demand.wants_cursor(*id))
+        };
+        runtime.select_cursor_planes(selected);
+        runtime.withhold_cursor(withhold);
     }
 
-    pub(super) fn cursor_tick(&mut self, id: OutputId) {
-        if let Some(p) = self.pipelines.iter_mut().find(|p| {
+    /// An idle variable refresh output shows its current frame again before
+    /// the panel waits past its minimum rate. Only while nothing of its own is
+    /// on the way to KMS: no ready frame, none in Volition.
+    pub(super) fn refresh_idle_vrr(
+        &mut self,
+        swapchains: &OutputSwapchains,
+        scanouts: &[Scanout],
+        now: Instant,
+    ) {
+        for pipeline in &mut self.pipelines {
+            let Some(hold) = pipeline.vrr_hold else {
+                continue;
+            };
+            if pipeline.powering_off
+                || pipeline.wake_modeset.is_some()
+                || pipeline.frames.in_flight.is_some()
+                || pipeline.frames.ready.is_some()
+                || now.saturating_duration_since(pipeline.last_scanout_at) < hold
+            {
+                continue;
+            }
+            let (Some(scanout), Some(framebuffer)) = (
+                scanouts.get(pipeline.scanout_index),
+                swapchains.framebuffer(pipeline.output_id, pipeline.scanning),
+            ) else {
+                continue;
+            };
+            match pipeline
+                .request
+                .refresh(scanout.surface.device_fd().as_fd(), framebuffer, None)
+            {
+                Ok(()) => pipeline.last_scanout_at = now,
+                // The previous refresh or a cursor update is still latching.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EBUSY | libc::EAGAIN | libc::EINTR)
+                    ) => {}
+                Err(error) => {
+                    warn!(
+                        output = scanout.output.name,
+                        %error,
+                        "idle variable refresh repeat refused; the panel may fall below its range"
+                    );
+                    pipeline.vrr_hold = None;
+                }
+            }
+        }
+    }
+
+    /// Wakes the loop for the next idle variable refresh repeat.
+    pub(super) fn limit_vrr_refresh_timeout(&self, now: Instant, timeout: Duration) -> Duration {
+        self.pipelines
+            .iter()
+            .filter(|pipeline| !pipeline.powering_off && pipeline.wake_modeset.is_none())
+            .filter_map(|pipeline| {
+                let due = pipeline.last_scanout_at + pipeline.vrr_hold?;
+                Some(due.saturating_duration_since(now))
+            })
+            .fold(timeout, Duration::min)
+    }
+
+    /// Moves an idle output's hardware cursor. On a variable refresh output
+    /// the move goes out with the current frame as one flip: the panel holds
+    /// its refresh until a flip, so a cursor-only commit would wait for it
+    /// and the cursor would move at the panel's idle rate.
+    pub(super) fn cursor_tick(
+        &mut self,
+        id: OutputId,
+        swapchains: &OutputSwapchains,
+        scanouts: &[Scanout],
+        now: Instant,
+    ) {
+        let Some(p) = self.pipelines.iter_mut().find(|p| {
             p.output_id == id
                 && !p.powering_off
                 && p.frames.in_flight.is_none()
                 && p.frames.ready.is_none()
-        }) && let Some(c) = p.cursor.as_mut()
-        {
+        }) else {
+            return;
+        };
+        let Some(c) = p.cursor.as_mut() else {
+            return;
+        };
+        let flip = p
+            .vrr_hold
+            .and(p.wake_modeset.is_none().then_some(()))
+            .and_then(|()| {
+                Some((
+                    scanouts.get(p.scanout_index)?,
+                    swapchains.framebuffer(p.output_id, p.scanning)?,
+                ))
+            });
+        let Some((scanout, framebuffer)) = flip else {
             c.move_only();
+            return;
+        };
+        let request = &p.request;
+        let mut flipped = false;
+        c.move_with(|cursor| {
+            request
+                .refresh(
+                    scanout.surface.device_fd().as_fd(),
+                    framebuffer,
+                    Some(cursor),
+                )
+                .inspect(|()| flipped = true)
+        });
+        if flipped {
+            p.last_scanout_at = now;
         }
     }
     pub(super) fn cursor_pending(&self) -> bool {
@@ -1147,7 +1421,7 @@ impl OutputScheduler {
         events: &mut RuntimeState,
     ) -> Result<Self, Box<dyn Error>> {
         let powered_outputs = scanouts.iter().filter(|scanout| scanout.powered).count();
-        runtime.select_cursor_plane(None);
+        runtime.select_cursor_planes(Vec::new());
         runtime.enable_kms_frame_clock();
         runtime.set_outputs_visible(powered_outputs > 0)?;
         let presentation = Volition::new(
@@ -1169,7 +1443,7 @@ impl OutputScheduler {
                     output_id: scanout.output.id,
                     scanout_index,
                     scanning: pool.current,
-                    scanning_screenshot_request_id: None,
+                    scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
                     wake_modeset: None,
@@ -1178,6 +1452,8 @@ impl OutputScheduler {
                     production: ProductionEstimate::default(),
                     blanking: Duration::ZERO,
                     vrr: scanout.output.vrr_enabled,
+                    vrr_hold: vrr_hold(scanout),
+                    last_scanout_at: Instant::now(),
                 })
             })
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
@@ -1319,7 +1595,6 @@ impl OutputScheduler {
             fence,
             damage: _,
             capture_revision,
-            screenshot_request_id,
             rendered_at,
             raster_transaction: _,
             request,
@@ -1347,7 +1622,6 @@ impl OutputScheduler {
                     delivery,
                     index,
                     capture_revision,
-                    screenshot_request_id,
                     request,
                     submitted_at: Instant::now(),
                     feedback,
@@ -1476,7 +1750,7 @@ impl OutputScheduler {
                     }
                     p.frames.in_flight.take();
                     runtime.release_output(p.output_id, id.frame)?;
-                    runtime.select_cursor_plane(None);
+                    runtime.select_cursor_planes(Vec::new());
                 }
                 volition::Event::Stalled(failure) => {
                     // Keep the pending frame and its Flutter ownership intact.
@@ -1526,7 +1800,7 @@ impl OutputScheduler {
                 .iter()
                 .position(|pool| pool.output_id == pipeline.output_id)
                 .ok_or("output pipeline lost its render-fence pool")?;
-            if frame.request.hardware_cursor
+            if frame.request.hardware_cursor()
                 != pipeline.cursor.as_ref().is_some_and(HardwareCursor::wanted)
                 || frame.request.fingerprint_epoch
                     != events.fingerprint.epoch_for(pipeline.output_id)
@@ -1654,7 +1928,7 @@ impl OutputScheduler {
                 .unwrap_or_default();
             let submit_lead = kms_submit_lead(blanking, frame.request.tick.nominal_interval);
             let queued_at = frame.delivery.is_some().then(Instant::now);
-            let hardware = frame.request.hardware_cursor;
+            let hardware = frame.request.hardware_cursor();
             let request = pipeline
                 .cursor
                 .as_ref()
@@ -1772,10 +2046,11 @@ impl OutputScheduler {
             events.pending.remove(&completion.crtc);
             let previous = pipeline.scanning;
             if let Some(c) = pipeline.cursor.as_mut() {
-                c.presented(presented.request.hardware_cursor);
+                c.presented(presented.request.hardware_cursor());
             }
             pipeline.scanning = presented.index;
-            pipeline.scanning_screenshot_request_id = presented.screenshot_request_id;
+            pipeline.scanning_cursor = presented.request.cursor;
+            pipeline.last_scanout_at = Instant::now();
             if let Err(error) = runtime.release_output(pipeline.output_id, previous) {
                 processing_error = Some(error);
                 break;
@@ -1865,11 +2140,16 @@ impl OutputScheduler {
                 timeline_target: presented.request.tick.presentation_target,
             };
             if let Some(audit) = self.audit.as_mut() {
+                let buffer_index = self
+                    .ready_fences
+                    .iter()
+                    .position(|pool| pool.output_id == presentation.id)
+                    .map(|pool| pool * self.audit_stride + presented.index);
                 audit.record_presentation(
                     pipeline_index,
+                    buffer_index,
                     completion.observed_at,
-                    presented.request.tick.render_deadline,
-                    presented.request.tick.presentation_target,
+                    &presented.request.tick,
                     completion.sequence,
                     completion.presented_at.is_some(),
                 );
@@ -1916,13 +2196,9 @@ impl OutputScheduler {
         if !frontend.has_pending_screencopy_for_output(tick.output) {
             return Ok(());
         }
-        if frontend.needs_composited_cursor(tick.output)
-            && self.pipelines.iter().any(|p| {
-                p.output_id == tick.output && p.cursor.as_ref().is_some_and(|c| c.scanning)
-            })
-        {
+        let Some(cursor) = self.scanning_cursor(tick.output, scanouts) else {
             return Ok(());
-        }
+        };
         let timestamp = frontend.screencopy_clock_now();
         let buffer = swapchains
             .for_output(tick.output)
@@ -1932,6 +2208,7 @@ impl OutputScheduler {
             renderer,
             buffer.scene_dmabuf(),
             tick.output,
+            cursor,
             timestamp,
             || runtime.retain_output(tick.output, buffer_index),
         )
@@ -1950,20 +2227,19 @@ impl OutputScheduler {
             .map(|pipeline| pipeline.scanning)
     }
 
-    pub(super) fn screenshot_framebuffer_for_output(
+    /// Where the frame on `output`'s screen shows the cursor; none while the
+    /// output is off.
+    pub(super) fn scanning_cursor(
         &self,
         output: OutputId,
-        request_id: u64,
         scanouts: &[Scanout],
-    ) -> Option<usize> {
+    ) -> Option<FrameCursor> {
         self.pipelines
             .iter()
             .find(|pipeline| {
-                !pipeline.powering_off
-                    && scanouts[pipeline.scanout_index].output.id == output
-                    && pipeline.scanning_screenshot_request_id == Some(request_id)
+                !pipeline.powering_off && scanouts[pipeline.scanout_index].output.id == output
             })
-            .map(|pipeline| pipeline.scanning)
+            .map(|pipeline| pipeline.scanning_cursor)
     }
 
     pub(super) fn has_submitted(&self) -> bool {
@@ -2097,6 +2373,23 @@ impl OutputScheduler {
         Ok(())
     }
 
+    /// Outputs that are on, whose frames a capture can wait for.
+    pub(super) fn screen_outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
+        self.pipelines
+            .iter()
+            .filter(|pipeline| !pipeline.powering_off)
+            .map(|pipeline| pipeline.output_id)
+    }
+
+    /// Whether every output that is on shows a frame a capture that does or
+    /// does not want the cursor can take as it is.
+    pub(super) fn screens_serve(&self, wants_cursor: bool) -> bool {
+        self.pipelines
+            .iter()
+            .filter(|pipeline| !pipeline.powering_off)
+            .all(|pipeline| pipeline.scanning_cursor.serves(wants_cursor))
+    }
+
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
         self.pipelines
             .iter()
@@ -2158,7 +2451,7 @@ impl OutputScheduler {
             output_id: output.output.id,
             scanout_index,
             scanning: framebuffer_index,
-            scanning_screenshot_request_id: None,
+            scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
             wake_modeset: Some(WakeModeset::new(Instant::now())),
@@ -2167,6 +2460,8 @@ impl OutputScheduler {
             production: ProductionEstimate::default(),
             blanking: Duration::ZERO,
             vrr: output.output.vrr_enabled,
+            vrr_hold: vrr_hold(output),
+            last_scanout_at: Instant::now(),
         });
         let _ = runtime;
         Ok(())
@@ -2231,16 +2526,34 @@ impl OutputScheduler {
 mod feedback_audit_tests {
     use super::*;
 
+    fn tick(render_deadline: Instant, presentation_target: Instant) -> FrameTick {
+        FrameTick {
+            output: OutputId(1),
+            sequence: 1,
+            nominal_interval: Duration::from_millis(4),
+            interval: Duration::from_millis(4),
+            render_deadline,
+            presentation_target,
+        }
+    }
+
     #[test]
     fn estimated_completions_do_not_create_physical_latency_or_bridge_sequences() {
         let now = Instant::now();
         let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
         audit.submitted_at[0] = Some(now - Duration::from_millis(2));
-        audit.record_presentation(0, now, now - Duration::from_millis(5), now, Some(42), true);
+        audit.record_presentation(
+            0,
+            None,
+            now,
+            &tick(now - Duration::from_millis(5), now),
+            Some(42),
+            true,
+        );
         assert_eq!(audit.physical_presentations, 1);
         assert_eq!(audit.submit_to_presentation.samples, 1);
         audit.submitted_at[0] = Some(now);
-        audit.record_presentation(0, now, now, now, None, false);
+        audit.record_presentation(0, None, now, &tick(now, now), None, false);
         assert_eq!(audit.estimated_presentations, 1);
         assert_eq!(audit.physical_presentations, 1);
         assert_eq!(audit.submit_to_presentation.samples, 1);
@@ -2250,9 +2563,9 @@ mod feedback_audit_tests {
         assert_eq!(audit.submitted_at[0], None);
         audit.record_presentation(
             0,
+            None,
             now + Duration::from_millis(8),
-            now,
-            now,
+            &tick(now, now),
             Some(1000),
             true,
         );
@@ -2261,20 +2574,55 @@ mod feedback_audit_tests {
         assert_eq!(audit.presentation_interval.samples, 0);
         assert_eq!(audit.completion_interval.samples, 2);
     }
+
+    #[test]
+    fn a_late_frame_names_the_stage_that_ran_over() {
+        let target = Instant::now() + Duration::from_millis(10);
+        let deadline = target - Duration::from_millis(2);
+        let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
+
+        // On time: no record.
+        audit.record_presentation(0, Some(1), target, &tick(deadline, target), Some(1), true);
+        assert_eq!(audit.late_frames_by_output[0], 0);
+
+        // Flutter handed the frame over after its render deadline.
+        audit.ready_published_at[1] = Some(deadline + Duration::from_millis(1));
+        audit.fence_signaled_at[1] = Some(deadline + Duration::from_millis(1));
+        audit.submitted_at[0] = Some(target - Duration::from_micros(500));
+        audit.record_presentation(
+            0,
+            Some(1),
+            target + Duration::from_millis(4),
+            &tick(deadline, target),
+            Some(2),
+            true,
+        );
+        let worst = audit.worst_late_frame_by_output[0].expect("late frame recorded");
+        assert_eq!(audit.late_frames_by_output[0], 1);
+        assert_eq!(worst.slow_stage(), "flutter");
+        assert_eq!(worst.late_us, 4000);
+        assert_eq!(worst.ready_us, Some(-1000));
+        assert_eq!(worst.submitted_us, Some(-500));
+
+        // Everything in time, flipped an edge late: the panel latch.
+        let frame = LateFrame {
+            ready_us: Some(-3000),
+            gpu_done_us: Some(-2500),
+            submitted_us: Some(-1000),
+            ..worst
+        };
+        assert_eq!(frame.slow_stage(), "display");
+        let frame = LateFrame {
+            gpu_done_us: Some(200),
+            ..frame
+        };
+        assert_eq!(frame.slow_stage(), "gpu");
+    }
 }
 
 #[cfg(test)]
 mod submit_lead_tests {
     use super::*;
-
-    #[test]
-    fn render_ahead_is_on_unless_turned_off() {
-        use std::env::VarError;
-        assert!(render_ahead_enabled(Err(&VarError::NotPresent)));
-        assert!(!render_ahead_enabled(Ok("0")));
-        assert!(render_ahead_enabled(Ok("1")));
-        assert!(!render_ahead_enabled(Ok("yes")));
-    }
 
     #[test]
     fn late_successor_is_kept_while_fresh_frames_cannot_reach_the_next_edge() {

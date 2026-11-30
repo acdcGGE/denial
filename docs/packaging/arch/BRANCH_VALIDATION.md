@@ -8,8 +8,9 @@ trigger the owner-operated builder.
 independently verifies an installable development candidate, the Arch
 packages for x86-64 and aarch64, within about ten minutes. That candidate
 uses package release `0` and is explicitly ineligible for signing or
-publication. Its Rust is built for speed (`compile_mode=fast-release`: no LTO,
-sixteen codegen units), it skips the Debian, RPM and Alpine archives, and
+publication. Its Rust is built for speed (`compile_mode=fast-release`: the development
+profile of `tools/lib/denial-architecture.sh`, no LTO, incremental, eight
+codegen units), it skips the Debian, RPM and Alpine archives, and
 a push whose changes since the last built, green `dev` commit touch only
 files no build, test or audit step reads (most of `docs/`, the phone package
 workflow and tools) reuses that validation without building.
@@ -64,11 +65,15 @@ The aarch64 build reruns steps 3, 4, 5 and 7 with `DENIAL_TARGET_ARCH=aarch64`
 from a worktree of the same commit, in the background while the x86-64 steps
 run (`tools/build-denial-aarch64-candidate`), with its own build and Rust
 target folders, using the same tools against the Arch Linux ARM root in
-`/srv/denial-builder/sysroot/aarch64`. Its engine is the locked aarch64 engine
+`/srv/denial-builder/sysroot/aarch64`. That root is a pacman root of
+`packaging/aarch64-sysroot.packages` and their dependencies: `tools/denial-builder`
+brings it to the live Arch Linux ARM repositories with `tools/alarm-sysroot`,
+as root on the builder, before it arms the runner, and arms nothing when that
+fails. The runner only reads it. Its engine is the locked aarch64 engine
 in `prebuilt/flutter-engine/linux-arm64-release`. Nothing runs on aarch64:
 the tests stay x86-64 only, and there is no aarch64 Alpine or Nix output. Its
-provenance records the build machine and a digest of the root it linked
-against.
+provenance records the build machine and a digest of the packages installed
+in the root it linked against.
 
 Routine branch validation does not build debug/profile engines or run the
 development-engine Flutter shell/widget suite. Those remain separately

@@ -5,12 +5,9 @@ use super::*;
 #[path = "handler.rs"]
 mod handler;
 
-#[path = "mapped_shm.rs"]
-mod mapped_shm;
-#[path = "native_window_pool.rs"]
-mod native_window_pool;
-use mapped_shm::{MappedShmPool, MappedShmStorage, PendingMappedShm};
-use native_window_pool::NativeWindowStorage;
+use super::native_window::LayerPlacement;
+pub(crate) use denial_stagecraft::client_buffer::*;
+use denial_stagecraft::native_window_pool::NativeWindowStorage;
 
 pub(in crate::flutter_runtime) use handler::FlutterGlHandler;
 pub(crate) use handler::client_formats;
@@ -35,6 +32,11 @@ impl ExternalTextureResourceBudget {
             budget: Arc::clone(self),
         })
     }
+
+    /// Bindings and engine leases alive now.
+    pub(in crate::flutter_runtime) fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
 }
 
 pub(in crate::flutter_runtime) struct ExternalTextureResourcePermit {
@@ -54,6 +56,9 @@ pub(in crate::flutter_runtime) struct ExternalTextureBinding {
     // buffer the client destroyed alive for as long as the binding is cached.
     pub(in crate::flutter_runtime) dmabuf_image: Option<usize>,
     pub(in crate::flutter_runtime) texture: u32,
+    /// The texture is bound to GL_TEXTURE_EXTERNAL_OES: the driver samples
+    /// this EGL image only as an external texture (linear on NVIDIA).
+    pub(in crate::flutter_runtime) external: bool,
     // Cached EGL imports also pin compositor-owned mapped backing storage.
     pub(in crate::flutter_runtime) _owned_shm: Option<ShmTextureFrame>,
     _owned_native: Option<Arc<NativeWindowStorage>>,
@@ -89,6 +94,12 @@ pub(in crate::flutter_runtime) struct CachedTextureBinding {
 impl CachedTextureBinding {
     fn texture(&self) -> u32 {
         self.binding.as_ref().map_or(0, |binding| binding.texture)
+    }
+
+    fn external(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|binding| binding.external)
     }
 
     /// Bytes of the texture an uploaded shared-memory frame fills; zero for
@@ -156,6 +167,8 @@ struct PreparedExternalTexture {
     width: usize,
     height: usize,
     name: u32,
+    /// `name` is a GL_TEXTURE_EXTERNAL_OES texture.
+    external: bool,
     resource: ExternalTextureLeaseResource,
     sampled_buffer: Option<ExternalBufferGuard>,
     native_samples: Vec<handler::native_client::NativeInputSample>,
@@ -373,6 +386,19 @@ impl<O: Eq + Hash, K: Eq, V: Clone> PartitionedRecencyCache<O, K, V> {
             .insert(key, value)
     }
 
+    /// Entries of every owner, and how many of them match.
+    pub(in crate::flutter_runtime) fn count(
+        &self,
+        mut predicate: impl FnMut(&K) -> bool,
+    ) -> (usize, usize) {
+        self.partitions
+            .values()
+            .flat_map(|partition| partition.entries.iter())
+            .fold((0, 0), |(all, matching), entry| {
+                (all + 1, matching + usize::from(predicate(&entry.key)))
+            })
+    }
+
     pub(in crate::flutter_runtime) fn remove(&mut self, owner: &O) -> Vec<V> {
         self.partitions
             .remove(owner)
@@ -399,484 +425,6 @@ impl<O: Eq + Hash, K: Eq, V: Clone> PartitionedRecencyCache<O, K, V> {
 }
 
 #[derive(Default)]
-struct ShmSnapshotPoolState {
-    buffers: Vec<Vec<u8>>,
-    retained_bytes: usize,
-}
-
-pub(crate) struct ShmSnapshotPool {
-    state: Mutex<ShmSnapshotPoolState>,
-    mapped: Option<Arc<MappedShmPool>>,
-}
-
-impl ShmSnapshotPool {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(ShmSnapshotPoolState {
-                buffers: Vec::with_capacity(MAX_RECYCLED_SHM_BUFFERS),
-                retained_bytes: 0,
-            }),
-            mapped: None,
-        }
-    }
-
-    pub(crate) fn new_for_device(device: smithay::backend::drm::DrmDeviceFd) -> Self {
-        let mut pool = Self::new();
-        match MappedShmPool::new(device) {
-            Ok(mapped) => pool.mapped = Some(Arc::new(mapped)),
-            Err(error) => warn!(%error, "mapped SHM GBM initialization unavailable"),
-        }
-        pool
-    }
-
-    pub(crate) fn enable_mapped(
-        &self,
-        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
-    ) {
-        if let Some(pool) = &self.mapped {
-            pool.enable(renderer);
-        }
-    }
-
-    pub(crate) fn acquire_mapped(&self, width: u32, height: u32) -> Option<PendingMappedShm> {
-        self.mapped.as_ref()?.acquire(width, height)
-    }
-
-    pub(crate) fn disable_mapped(&self, error: &std::io::Error) {
-        if let Some(pool) = &self.mapped {
-            pool.disable(error);
-        }
-    }
-
-    pub(crate) fn acquire(&self, desired_len: usize) -> Vec<u8> {
-        let mut state = lock(&self.state);
-        let candidate = state
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, buffer)| buffer.capacity() >= desired_len)
-            .min_by_key(|(_, buffer)| buffer.capacity())
-            .map(|(index, _)| index);
-        let Some(index) = candidate else {
-            return Vec::new();
-        };
-        let mut buffer = state.buffers.swap_remove(index);
-        state.retained_bytes = state.retained_bytes.saturating_sub(buffer.capacity());
-        buffer.clear();
-        buffer
-    }
-
-    fn recycle(&self, mut buffer: Vec<u8>) {
-        buffer.clear();
-        let retained = buffer.capacity();
-        if retained == 0 || retained > MAX_RECYCLED_SHM_BYTES {
-            return;
-        }
-        let mut state = lock(&self.state);
-        let Some(next_retained) = state.retained_bytes.checked_add(retained) else {
-            return;
-        };
-        if state.buffers.len() >= MAX_RECYCLED_SHM_BUFFERS || next_retained > MAX_RECYCLED_SHM_BYTES
-        {
-            return;
-        }
-        state.buffers.push(buffer);
-        state.retained_bytes = next_retained;
-    }
-}
-
-struct ShmPixelStorage {
-    pixels: Option<Vec<u8>>,
-    pool: Weak<ShmSnapshotPool>,
-    mapped: Option<Arc<MappedShmStorage>>,
-    fully_transparent: bool,
-}
-
-impl Drop for ShmPixelStorage {
-    fn drop(&mut self) {
-        let Some(pixels) = self.pixels.take() else {
-            return;
-        };
-        if let Some(pool) = self.pool.upgrade() {
-            pool.recycle(pixels);
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ShmTextureFrame {
-    width: u32,
-    height: u32,
-    revision: u64,
-    rgba: Arc<ShmPixelStorage>,
-    feedback: Option<crate::surface_feedback::SurfaceFeedback>,
-    color: Option<Arc<crate::color_space::SurfaceColor>>,
-    /// The surface's opaque region covers it: see `ExternalTextureSource::opaque`.
-    opaque: bool,
-}
-
-impl ShmTextureFrame {
-    pub(crate) fn new_owned(
-        width: u32,
-        height: u32,
-        revision: u64,
-        rgba: Vec<u8>,
-    ) -> Result<Self, &'static str> {
-        Self::from_pixels(width, height, revision, rgba, Weak::new())
-    }
-
-    pub(crate) fn new_pooled(
-        width: u32,
-        height: u32,
-        revision: u64,
-        rgba: Vec<u8>,
-        pool: &Arc<ShmSnapshotPool>,
-    ) -> Result<Self, &'static str> {
-        Self::from_pixels(width, height, revision, rgba, Arc::downgrade(pool))
-    }
-
-    fn from_pixels(
-        width: u32,
-        height: u32,
-        revision: u64,
-        rgba: Vec<u8>,
-        pool: Weak<ShmSnapshotPool>,
-    ) -> Result<Self, &'static str> {
-        let expected = usize::try_from(width)
-            .ok()
-            .and_then(|width| width.checked_mul(usize::try_from(height).ok()?))
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or("SHM texture dimensions overflow")?;
-        if width == 0 || height == 0 || rgba.len() != expected {
-            return Err("SHM texture has invalid dimensions or payload length");
-        }
-        Ok(Self {
-            width,
-            height,
-            revision,
-            feedback: None,
-            color: None,
-            opaque: false,
-            // Keep the snapshot's Vec allocation intact. Converting Vec<u8>
-            // into Arc<[u8]> may copy the complete client frame.
-            rgba: Arc::new(ShmPixelStorage {
-                pixels: Some(rgba),
-                pool,
-                mapped: None,
-                fully_transparent: false,
-            }),
-        })
-    }
-
-    pub(crate) fn new_mapped(
-        width: u32,
-        height: u32,
-        revision: u64,
-        mapped: Arc<MappedShmStorage>,
-        fully_transparent: bool,
-    ) -> Self {
-        Self {
-            width,
-            height,
-            revision,
-            feedback: None,
-            color: None,
-            opaque: false,
-            rgba: Arc::new(ShmPixelStorage {
-                pixels: None,
-                pool: Weak::new(),
-                mapped: Some(mapped),
-                fully_transparent,
-            }),
-        }
-    }
-
-    pub(crate) fn pixels(&self) -> &[u8] {
-        self.rgba
-            .pixels
-            .as_deref()
-            .expect("live SHM frame lost its pixel storage")
-    }
-
-    /// Names these pixels while anything holds the name: storage is
-    /// immutable once published, so the same name means the same pixels.
-    pub(in crate::flutter_runtime) fn pixels_id(&self) -> ShmPixelsId {
-        ShmPixelsId(Arc::downgrade(&self.rgba))
-    }
-
-    pub(crate) fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub(crate) fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub(crate) fn same_cursor_pixels(&self, other: &Self) -> bool {
-        self.revision == other.revision && Arc::ptr_eq(&self.rgba, &other.rgba)
-    }
-
-    pub(crate) fn pixels_if_single(&self) -> Option<[u8; 4]> {
-        (self.width == 1 && self.height == 1).then(|| {
-            self.pixels()
-                .try_into()
-                .expect("one RGBA pixel is four bytes")
-        })
-    }
-
-    pub(crate) fn is_fully_transparent(&self) -> bool {
-        if self.rgba.mapped.is_some() {
-            return self.rgba.fully_transparent;
-        }
-        self.pixels()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[3] == 0)
-    }
-}
-
-/// A frame's pixel storage, by identity (`ShmTextureFrame::pixels_id`). The
-/// weak reference keeps the allocation's address from being reused.
-#[derive(Clone)]
-pub(in crate::flutter_runtime) struct ShmPixelsId(Weak<ShmPixelStorage>);
-
-impl PartialEq for ShmPixelsId {
-    fn eq(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl ShmPixelsId {
-    pub(in crate::flutter_runtime) fn names(&self, frame: &ShmTextureFrame) -> bool {
-        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&frame.rgba))
-    }
-}
-
-#[derive(Clone)]
-pub(in crate::flutter_runtime) enum ExternalBufferGuard {
-    Wayland {
-        // Drops first: wl_buffer.release precedes the release point.
-        _guard: RendererBufferGuard,
-        release: Option<Arc<crate::client_release::ClientRelease>>,
-    },
-    OwnedShm {
-        frame: ShmTextureFrame,
-    },
-    OwnedNative {
-        storage: Arc<NativeWindowStorage>,
-    },
-}
-
-impl ExternalBufferGuard {
-    /// Hand `fence`, a submission that sampled this guard's buffer, to the
-    /// client release, and stop holding the release.
-    fn sampled_by(&mut self, fence: &Arc<OwnedFd>) {
-        if let Self::Wayland { release, .. } = self
-            && let Some(release) = release.take()
-        {
-            release.sampled_by(fence);
-        }
-    }
-
-    fn owned_native(&self) -> Option<&Arc<NativeWindowStorage>> {
-        match self {
-            Self::OwnedNative { storage } => Some(storage),
-            _ => None,
-        }
-    }
-
-    pub(in crate::flutter_runtime) fn owned_shm(&self) -> Option<&ShmTextureFrame> {
-        match self {
-            Self::OwnedShm { frame } => Some(frame),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(in crate::flutter_runtime) enum ExternalTextureSource {
-    Dmabuf {
-        dmabuf: Dmabuf,
-        buffer_guard: Option<ExternalBufferGuard>,
-        revision: u64,
-        feedback: Option<crate::surface_feedback::SurfaceFeedback>,
-        color: Option<Arc<crate::color_space::SurfaceColor>>,
-        /// See `ExternalTextureSource::opaque`.
-        opaque: bool,
-    },
-    Shm(ShmTextureFrame),
-}
-
-impl ExternalTextureSource {
-    /// The buffer's size in pixels.
-    fn pixel_size(&self) -> (u32, u32) {
-        match self {
-            Self::Dmabuf { dmabuf, .. } => (dmabuf.width(), dmabuf.height()),
-            Self::Shm(frame) => (frame.width(), frame.height()),
-        }
-    }
-
-    fn feedback(&self) -> Option<crate::surface_feedback::SurfaceFeedback> {
-        match self {
-            Self::Dmabuf { feedback, .. } => feedback.clone(),
-            Self::Shm(frame) => frame.feedback.clone(),
-        }
-    }
-
-    pub(in crate::flutter_runtime) fn color(
-        &self,
-    ) -> Option<Arc<crate::color_space::SurfaceColor>> {
-        match self {
-            Self::Dmabuf { color, .. } => color.clone(),
-            Self::Shm(frame) => frame.color.clone(),
-        }
-    }
-
-    /// The surface shows these pixels at full opacity and its opaque region
-    /// (`wl_surface.set_opaque_region`) covers all of it: what lies under it
-    /// cannot be seen, whatever alpha the buffer's format carries.
-    pub(in crate::flutter_runtime) fn opaque(&self) -> bool {
-        match self {
-            Self::Dmabuf { opaque, .. } => *opaque,
-            Self::Shm(frame) => frame.opaque,
-        }
-    }
-
-    pub(in crate::flutter_runtime) fn generation(&self) -> u64 {
-        match self {
-            Self::Dmabuf { revision, .. } => *revision,
-            Self::Shm(frame) => frame.revision,
-        }
-    }
-
-    pub(in crate::flutter_runtime) fn same_generation(&self, other: &Self) -> bool {
-        match (self.feedback(), other.feedback()) {
-            (Some(a), Some(b)) if a.same(&b) => {}
-            (None, None) => {}
-            _ => return false,
-        }
-        if self.color() != other.color() {
-            return false;
-        }
-
-        match (self, other) {
-            (
-                Self::Dmabuf {
-                    dmabuf: current_buffer,
-                    revision: current,
-                    ..
-                },
-                Self::Dmabuf {
-                    dmabuf: next_buffer,
-                    revision: next,
-                    ..
-                },
-            ) => current == next && current_buffer == next_buffer,
-            (Self::Shm(current), Self::Shm(next)) => {
-                current.revision == next.revision
-                    && current.width == next.width
-                    && current.height == next.height
-                    && Arc::ptr_eq(&current.rgba, &next.rgba)
-            }
-            _ => false,
-        }
-    }
-}
-
-/// What changed in a surface's buffer since the frame published before it,
-/// in buffer pixels `[x, y, width, height]`, between two of its commits.
-#[derive(Clone, Debug)]
-pub(crate) struct BufferDamage {
-    pub(crate) since: Option<smithay::backend::renderer::utils::CommitCounter>,
-    pub(crate) commit: smithay::backend::renderer::utils::CommitCounter,
-    pub(crate) rects: Vec<[i32; 4]>,
-}
-
-/// What changed in a texture's pixels over some frames.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum PixelDamage {
-    #[default]
-    Nothing,
-    /// Buffer pixels `[x, y, width, height]`.
-    Rects(Vec<[i32; 4]>),
-    Whole,
-}
-
-impl PixelDamage {
-    /// More rects than this become their bounds.
-    const MAX_RECTS: usize = 16;
-
-    fn join(&mut self, more: Self) {
-        *self = match (std::mem::take(self), more) {
-            (Self::Whole, _) | (_, Self::Whole) => Self::Whole,
-            (Self::Nothing, more) => more,
-            (this, Self::Nothing) => this,
-            (Self::Rects(mut rects), Self::Rects(more)) => {
-                rects.extend(more);
-                if rects.len() > Self::MAX_RECTS {
-                    let bounds = rects.iter().fold(rects[0], |[x, y, w, h], r| {
-                        let (left, top) = (x.min(r[0]), y.min(r[1]));
-                        let right = (x + w).max(r[0] + r[2]);
-                        let bottom = (y + h).max(r[1] + r[3]);
-                        [left, top, right - left, bottom - top]
-                    });
-                    rects = vec![bounds];
-                }
-                Self::Rects(rects)
-            }
-        };
-    }
-}
-
-/// The generations that last became a slot's current, oldest first, each
-/// with what changed from the one before it.
-#[derive(Clone, Debug, Default)]
-pub(in crate::flutter_runtime) struct DamageHistory(VecDeque<HistoryEntry>);
-
-#[derive(Clone, Debug)]
-struct HistoryEntry {
-    generation: u64,
-    previous: Option<u64>,
-    damage: PixelDamage,
-}
-
-impl DamageHistory {
-    const KEPT: usize = 8;
-
-    fn push(&mut self, generation: u64, previous: Option<u64>, damage: PixelDamage) {
-        if self.0.len() == Self::KEPT {
-            self.0.pop_front();
-        }
-        self.0.push_back(HistoryEntry {
-            generation,
-            previous,
-            damage,
-        });
-    }
-
-    /// The buffer pixels that changed from generation `old` to `new`
-    /// (`[x, y, width, height]`); None when that is not known.
-    pub(in crate::flutter_runtime) fn between(&self, old: u64, new: u64) -> Option<Vec<[i32; 4]>> {
-        let mut changed = PixelDamage::Nothing;
-        let mut at = new;
-        for _ in 0..Self::KEPT {
-            if at == old {
-                return match changed {
-                    PixelDamage::Nothing => Some(Vec::new()),
-                    PixelDamage::Rects(rects) => Some(rects),
-                    PixelDamage::Whole => None,
-                };
-            }
-            let entry = self.0.iter().rev().find(|entry| entry.generation == at)?;
-            changed.join(entry.damage.clone());
-            at = entry.previous?;
-        }
-        None
-    }
-}
-
-#[derive(Default)]
 pub(in crate::flutter_runtime) struct ExternalTextureSlot {
     pub(in crate::flutter_runtime) current: Option<ExternalTextureSource>,
     pub(in crate::flutter_runtime) queued: Option<ExternalTextureSource>,
@@ -885,6 +433,14 @@ pub(in crate::flutter_runtime) struct ExternalTextureSlot {
     desired_presentation: denial_flutter_engine::ExternalTexturePresentation,
     queued_presentation: denial_flutter_engine::ExternalTexturePresentation,
     lookahead_presentation: denial_flutter_engine::ExternalTexturePresentation,
+    /// How `current` shows in its native window, as committed with it; None
+    /// when its commit said nothing, and the window's plan places it.
+    pub(in crate::flutter_runtime) layer: Option<LayerPlacement>,
+    desired_layer: Option<LayerPlacement>,
+    queued_layer: Option<LayerPlacement>,
+    lookahead_layer: Option<LayerPlacement>,
+    /// `layer` changed since the window's damage was last taken.
+    layer_unreported: bool,
     pub(in crate::flutter_runtime) current_sampled: bool,
     pub(in crate::flutter_runtime) expects_sample: bool,
     /// When the two generations before the newest arrived.
@@ -910,8 +466,21 @@ impl ExternalTextureSlot {
     pub(in crate::flutter_runtime) fn reset_cursor_queue(&mut self) {
         *self = Self {
             desired_presentation: self.desired_presentation,
+            desired_layer: self.desired_layer,
             ..Self::default()
         };
+    }
+
+    /// A hidden window's frame: no frame clock advances a texture nothing
+    /// draws, so the slot would hold the buffers its newest frame replaced
+    /// until the window shows again. The newest frame becomes current at
+    /// once and the rest go back to the client.
+    pub(in crate::flutter_runtime) fn keep_newest(&mut self) -> bool {
+        let changed = self.queued.is_some();
+        while self.queued.is_some() {
+            self.promote();
+        }
+        changed
     }
 
     pub(in crate::flutter_runtime) fn queue(
@@ -919,6 +488,7 @@ impl ExternalTextureSlot {
         source: ExternalTextureSource,
         expects_sample: bool,
         presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
+        layer: Option<LayerPlacement>,
         damage: Option<&BufferDamage>,
         now: Instant,
     ) -> bool {
@@ -940,9 +510,13 @@ impl ExternalTextureSlot {
                 PixelDamage::Whole
             }
         };
-        let changed = presentation.is_some_and(|next| next != self.desired_presentation);
+        // A full scene update places the buffer; a buffer-only one keeps
+        // the placement of the commit before it.
+        let changed = presentation
+            .is_some_and(|next| next != self.desired_presentation || layer != self.desired_layer);
         if let Some(next) = presentation {
             self.desired_presentation = next;
+            self.desired_layer = layer;
         }
         let unchanged = self
             .queued
@@ -966,6 +540,7 @@ impl ExternalTextureSlot {
                 .is_some_and(|candidate| candidate.same_generation(&source))
             {
                 self.queued_presentation = self.desired_presentation;
+                self.queued_layer = self.desired_layer;
                 return true;
             }
             if self
@@ -974,6 +549,7 @@ impl ExternalTextureSlot {
                 .is_some_and(|candidate| candidate.same_generation(&source))
             {
                 self.lookahead_presentation = self.desired_presentation;
+                self.lookahead_layer = self.desired_layer;
                 return true;
             }
         }
@@ -986,6 +562,8 @@ impl ExternalTextureSlot {
                 .push(source.generation(), None, PixelDamage::Whole);
             self.current = Some(source);
             self.presentation = self.desired_presentation;
+            self.layer_unreported |= self.layer != self.desired_layer;
+            self.layer = self.desired_layer;
             self.unreported = PixelDamage::Whole;
             self.current_sampled = false;
             self.earlier_commits = [self.earlier_commits[1], Some(now)];
@@ -1007,11 +585,13 @@ impl ExternalTextureSlot {
             joined.join(damage);
             self.queued = Some(source);
             self.queued_presentation = self.desired_presentation;
+            self.queued_layer = self.desired_layer;
             self.queued_damage = joined;
             self.lookahead = None;
         } else {
             self.lookahead = Some(source);
             self.lookahead_presentation = self.desired_presentation;
+            self.lookahead_layer = self.desired_layer;
             self.lookahead_damage.join(damage);
         }
         true
@@ -1024,6 +604,12 @@ impl ExternalTextureSlot {
         {
             return false;
         }
+        self.promote();
+        true
+    }
+
+    /// Make the queued frame current.
+    fn promote(&mut self) {
         let damage = match self.presentation == self.queued_presentation {
             true => std::mem::take(&mut self.queued_damage),
             false => PixelDamage::Whole,
@@ -1038,11 +624,13 @@ impl ExternalTextureSlot {
         self.unreported.join(damage);
         self.current = self.queued.take();
         self.presentation = self.queued_presentation;
+        self.layer_unreported |= self.layer != self.queued_layer;
+        self.layer = self.queued_layer;
         self.queued = self.lookahead.take();
         self.queued_presentation = self.lookahead_presentation;
+        self.queued_layer = self.lookahead_layer;
         self.queued_damage = std::mem::take(&mut self.lookahead_damage);
         self.current_sampled = false;
-        true
     }
 
     /// What changed in `current` since the last call, as unit rects of the
@@ -1112,6 +700,16 @@ impl ExternalTextureSlot {
     /// Whether `current` changed since its damage was last taken.
     pub(in crate::flutter_runtime) fn has_unreported_damage(&self) -> bool {
         self.unreported != PixelDamage::Nothing
+    }
+
+    /// Whether `current` shows elsewhere in its native window than when
+    /// this was last asked: the window then changed whole.
+    pub(in crate::flutter_runtime) fn take_layer_change(&mut self) -> bool {
+        std::mem::take(&mut self.layer_unreported)
+    }
+
+    pub(in crate::flutter_runtime) fn layer_changed(&self) -> bool {
+        self.layer_unreported
     }
 
     pub(in crate::flutter_runtime) fn has_queued(&self) -> bool {
@@ -1301,8 +899,12 @@ pub(crate) struct ExternalTextureFrame {
     pub presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
     source: ExternalTextureSource,
     pub(crate) expects_sample: bool,
+    /// Its window is off screen: nothing draws this texture until it shows.
+    pub(crate) hidden: bool,
     /// What changed since the surface's previous frame; None: unknown.
     pub(crate) damage: Option<BufferDamage>,
+    /// How a native window shows this buffer, set with `presentation`.
+    pub(in crate::flutter_runtime) layer: Option<LayerPlacement>,
 }
 
 impl ExternalTextureFrame {
@@ -1396,7 +998,9 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample,
+            hidden: false,
             damage: None,
+            layer: None,
         }
     }
 
@@ -1413,7 +1017,9 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample: false,
+            hidden: false,
             damage: None,
+            layer: None,
         }
     }
 
@@ -1435,7 +1041,9 @@ impl ExternalTextureFrame {
             presentation: None,
             source,
             expects_sample,
+            hidden: false,
             damage: None,
+            layer: None,
         }
     }
 }
@@ -1499,13 +1107,40 @@ mod cache_retirement_tests {
             ..Default::default()
         };
         let now = Instant::now();
-        slot.queue(source(1), true, Some(presentation), None, now);
-        slot.queue(source(2), true, None, None, now);
+        slot.queue(source(1), true, Some(presentation), None, None, now);
+        slot.queue(source(2), true, None, None, None, now);
         assert!(!slot.advance(Duration::from_millis(7)));
         slot.reset_cursor_queue();
-        slot.queue(source(3), true, None, None, now);
+        slot.queue(source(3), true, None, None, None, now);
         assert_eq!(slot.current.as_ref().unwrap().generation(), 3);
         assert_eq!(slot.presentation, presentation);
+        assert!(!slot.has_queued());
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_only_its_newest_frame() {
+        let mut slot = ExternalTextureSlot::default();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let now = Instant::now();
+        slot.queue(source(1), true, None, None, None, now);
+        slot.queue(source(2), true, None, None, None, now);
+        // Shown but not yet sampled: the second frame waits for the first.
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 1);
+        assert!(slot.has_queued());
+        // The window hides: its queued frame becomes current at once.
+        slot.queue(source(2), false, None, None, None, now);
+        assert!(slot.keep_newest());
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 2);
+        assert!(!slot.has_queued());
+        // A hidden window's new frames replace the old one at once.
+        slot.queue(source(3), false, None, None, None, now);
+        slot.queue(source(4), false, None, None, None, now);
+        assert!(slot.keep_newest());
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 4);
         assert!(!slot.has_queued());
     }
 
@@ -1539,7 +1174,14 @@ mod cache_retirement_tests {
         };
         let mut slot = ExternalTextureSlot::default();
         // The first buffer is new as a whole.
-        slot.queue(source(1), true, None, Some(&damage(None, 1, vec![])), at(0));
+        slot.queue(
+            source(1),
+            true,
+            None,
+            None,
+            Some(&damage(None, 1, vec![])),
+            at(0),
+        );
         assert_eq!(take(&mut slot), None);
         assert_eq!(take(&mut slot), Some(vec![]));
 
@@ -1548,6 +1190,7 @@ mod cache_retirement_tests {
         slot.queue(
             source(2),
             true,
+            None,
             None,
             Some(&damage(Some(1), 2, vec![[10, 10, 8, 8]])),
             at(8),
@@ -1560,6 +1203,7 @@ mod cache_retirement_tests {
             source(3),
             true,
             None,
+            None,
             Some(&damage(Some(2), 3, vec![[0, 0, 9, 4]])),
             at(16),
         );
@@ -1567,6 +1211,7 @@ mod cache_retirement_tests {
         slot.queue(
             source(4),
             true,
+            None,
             None,
             Some(&damage(Some(3), 4, vec![[90, 45, 10, 5]])),
             at(24),
@@ -1582,12 +1227,13 @@ mod cache_retirement_tests {
             source(5),
             true,
             None,
+            None,
             Some(&damage(Some(5), 6, vec![[0, 0, 1, 1]])),
             at(32),
         );
         tick(&mut slot);
         assert_eq!(take(&mut slot), None);
-        slot.queue(source(6), true, None, None, at(40));
+        slot.queue(source(6), true, None, None, None, at(40));
         tick(&mut slot);
         assert_eq!(take(&mut slot), None);
     }
@@ -1612,16 +1258,16 @@ mod cache_retirement_tests {
         };
         let mut slot = ExternalTextureSlot::default();
         // The first buffer shows at once; there is nothing to pace against.
-        slot.queue(source(1), true, None, None, at(0));
+        slot.queue(source(1), true, None, None, None, at(0));
         assert_eq!(generations(&slot), [Some(1), None, None]);
         assert!(!tick(&mut slot));
 
         // Commits at the output's rate keep the successor through a straddled
         // tick and through missed ones.
-        slot.queue(source(2), true, None, None, at(6_900));
-        slot.queue(source(3), true, None, None, at(7_100));
+        slot.queue(source(2), true, None, None, None, at(6_900));
+        slot.queue(source(3), true, None, None, None, at(7_100));
         assert_eq!(generations(&slot), [Some(1), Some(2), Some(3)]);
-        slot.queue(source(4), true, None, None, at(14_000));
+        slot.queue(source(4), true, None, None, None, at(14_000));
         assert!(!slot.latest_only);
         assert_eq!(generations(&slot), [Some(1), Some(2), Some(4)]);
         assert!(tick(&mut slot));
@@ -1631,15 +1277,15 @@ mod cache_retirement_tests {
         // Three commits within one interval: only the newest stays queued,
         // and later fast commits replace it.
         for (revision, micros) in [(5, 20_000), (6, 22_000), (7, 24_000), (8, 26_000)] {
-            slot.queue(source(revision), true, None, None, at(micros));
+            slot.queue(source(revision), true, None, None, None, at(micros));
         }
         assert!(slot.latest_only);
         assert_eq!(generations(&slot), [Some(4), Some(8), None]);
 
         // Back at the output's rate, the successor is kept again.
         assert!(tick(&mut slot));
-        slot.queue(source(9), true, None, None, at(33_000));
-        slot.queue(source(10), true, None, None, at(40_000));
+        slot.queue(source(9), true, None, None, None, at(33_000));
+        slot.queue(source(10), true, None, None, None, at(40_000));
         assert!(!slot.latest_only);
         assert_eq!(generations(&slot), [Some(8), Some(9), Some(10)]);
     }
@@ -1659,6 +1305,7 @@ mod cache_retirement_tests {
             binding: Some(ExternalTextureBinding {
                 dmabuf_image: None,
                 texture: 43,
+                external: false,
                 _owned_shm: Some(frame),
                 _owned_native: None,
                 _resource_permit: budget.try_acquire().unwrap(),
@@ -1693,6 +1340,7 @@ mod cache_retirement_tests {
                 _owned_shm: None,
                 _owned_native: None,
                 texture: 41,
+                external: false,
                 _resource_permit: budget.try_acquire().unwrap(),
             }),
             retirements: Arc::clone(&retirements),
@@ -1708,6 +1356,7 @@ mod cache_retirement_tests {
                 _owned_shm: None,
                 _owned_native: None,
                 texture: 42,
+                external: false,
                 _resource_permit: budget.try_acquire().unwrap(),
             }),
             retirements: Arc::clone(&retirements),
@@ -1759,6 +1408,7 @@ mod cache_retirement_tests {
                     _owned_shm: None,
                     _owned_native: None,
                     texture,
+                    external: false,
                     _resource_permit: budget.try_acquire().unwrap(),
                 }),
                 retirements: Arc::clone(&retirements),
