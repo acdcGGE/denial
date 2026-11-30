@@ -93,7 +93,7 @@ stage_engine() {
     icui18n=$SYSROOT/usr/lib/libicui18n.so.80.0.1
     icudata=$SYSROOT/usr/lib/libicudata.so.80.0.1
   fi
-  if [ -f "$icuuc" ] && [ -f "$icudata" ]; then
+  if [ -f "$icuuc" ] && [ -f "$icui18n" ] && [ -f "$icudata" ]; then
     install -Dm755 "$icuuc" "$root/usr/lib/denial/flutter/lib/"
     install -Dm755 "$icui18n" "$root/usr/lib/denial/flutter/lib/"
     install -Dm755 "$icudata" "$root/usr/lib/denial/flutter/lib/"
@@ -103,6 +103,8 @@ stage_engine() {
     install -Dm644 /dev/stdin "$root/etc/ld.so.conf.d/denial-flutter-engine.conf" <<'EOF'
 /usr/lib/denial/flutter/lib
 EOF
+  else
+    die "缺少 ICU 80 库: $icuuc（请设置 SYSROOT，或先运行 build.sh engine）"
   fi
 
   local share=$root/usr/share/denial/flutter-engine
