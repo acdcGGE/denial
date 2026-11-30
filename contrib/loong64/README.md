@@ -54,7 +54,7 @@ cd "$WORK/flutter" && gclient sync -D    # 需要 depot_tools
 ```bash
 ./contrib/loong64/build.sh all
 # 或分阶段
-./contrib/loong64/build.sh env engine tool shell rust apps kit payload
+./contrib/loong64/build.sh env engine tool shell rust settings apps kit payload
 ```
 
 路径覆盖：`WORK`、`SYSROOT`、`SYSROOT_URL`、`FLUTTER`、`FLUTTER_URL`、`GN`、`JOBS`。默认 `WORK=${XDG_CACHE_HOME:-~/.cache}/denial-loong64`。
@@ -62,6 +62,8 @@ cd "$WORK/flutter" && gclient sync -D    # 需要 depot_tools
 产物：`$WORK/payload`、`$WORK/denial-linux-loong64.tar.gz`；pacman 包用 `./contrib/loong64/package-pkg.sh` 生成到 `$WORK/pkgs`。
 
 `apps` 阶段交叉编译独立应用：`native_app`（runner，产物 `denial-app`）、`polkit_app` 与 `plugin_manager_app`，组成 `$WORK/apps/{polkit,plugin-manager}` bundle，并并入 payload（`lib/denial/`）与 `denial` 包。同时把 `packages/denial_plugin_manager` 交叉编成 loong64 AOT ELF（`$WORK/apps/plugin-manager-backend/denial-plugins.so`），随 `denial` 包安装为 `/usr/bin/denial-plugins`（`dartaotruntime` 包装脚本）。
+
+`settings` 阶段用同一套交叉环境编译独立的 GPUI 程序 `denial-settings`（denial-apps + gpui-touch，版本锁见 `settings/SOURCE_LOCK.json`），产物 `$WORK/rust-settings/<triple>/release/settings` 随 `denial` 包安装为 `/usr/lib/denial-apps/settings`，并提供 `/usr/bin/denial-settings`、`org.denialwm.{Settings,Welcome}.desktop` 与图标；shell 通过 PATH 上的 `denial-settings` 打开设置。
 
 `kit` 阶段组装设备端插件构建套件：`contrib/loong64/prepare-plugin-kit` 把目标 Flutter SDK、引擎编译器（`gen_snapshot` / `impellerc` / `font-subset` / `const_finder`）、已编译的 `flutter_tools.snapshot` 与运行时包打进 `$WORK/apps/plugin-build-kit`，并构造精简的 loong64 Dart SDK（`$WORK/dart-sdk-loong64`）。安装后布局：
 

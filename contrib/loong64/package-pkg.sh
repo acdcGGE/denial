@@ -13,6 +13,7 @@ ENGINE_OUT=${ENGINE_OUT:-$FLUTTER/engine/src/flutter/out/denial_linux_loong64_re
 RUST_REL=${RUST_REL:-$WORK/rust/loongarch64-unknown-linux-gnu/release}
 SHELL_OUT=${SHELL_OUT:-$WORK/shell-assembly}
 APPS_OUT=${APPS_OUT:-$WORK/apps}
+SETTINGS_BIN=${SETTINGS_BIN:-$WORK/rust-settings/loongarch64-unknown-linux-gnu/release/settings}
 PKGVER=${1:-0.6.10}
 PKGREL=1
 # Arch Linux Loong 使用 loong64；AOSC 等发行版可设 ARCH=loongarch64
@@ -225,6 +226,32 @@ stage_denial() {
         > "$root/usr/lib/denial/plugin-manager/denial-plugin-manager.installation.json"
       chmod 644 "$root/usr/lib/denial/plugin-manager/denial-plugin-manager.installation.json"
     fi
+  fi
+
+  # 设置/Welcome 是独立的 GPUI 程序；shell 通过 PATH 上的 denial-settings 启动，
+  # desktop 入口供启动器按 org.denialwm.Settings / org.denialwm.Welcome 匹配窗口。
+  if [ -x "$SETTINGS_BIN" ]; then
+    local settings_src
+    settings_src=$("$DENIAL_ROOT/tools/denial-settings" source)
+    install -Dm755 "$SETTINGS_BIN" "$root/usr/lib/denial-apps/settings"
+    ln -sfn ../lib/denial-apps/settings "$root/usr/bin/denial-settings"
+    for entry in org.denialwm.Settings org.denialwm.Welcome; do
+      install -Dm644 "$DENIAL_ROOT/settings/$entry.desktop" \
+        "$root/usr/share/applications/$entry.desktop"
+    done
+    install -Dm644 "$settings_src/denial-apps/apps/settings/org.denialwm.Settings.png" \
+      "$root/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+    install -Dm644 "$DENIAL_ROOT/settings/SOURCE_LOCK.json" \
+      "$root/usr/share/denial/settings/SOURCE_LOCK.json"
+    install -Dm644 "$settings_src/denial-apps/LICENSE.md" \
+      "$root/usr/share/licenses/denial/settings/LICENSE.md"
+    if [ -d "$settings_src/denial-apps/LICENSES" ]; then
+      cp -a "$settings_src/denial-apps/LICENSES" \
+        "$root/usr/share/licenses/denial/settings/third-party"
+      chmod -R u=rwX,go=rX "$root/usr/share/licenses/denial/settings"
+    fi
+  else
+    die "缺少 denial-settings: $SETTINGS_BIN（先运行 build.sh settings）"
   fi
 
   # 插件构建套件：设备端编译第三方插件所需的 Flutter SDK 与引擎编译器

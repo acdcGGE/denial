@@ -3,7 +3,7 @@
 #
 # 用法:
 #   ./contrib/loong64/build.sh <stage> [stage...]
-#   stage: env | engine | tool | shell | rust | apps | kit | payload | all
+#   stage: env | engine | tool | shell | rust | settings | apps | kit | payload | all
 #
 # 可覆盖的环境变量:
 #   WORK           构建根目录            (默认 ${XDG_CACHE_HOME:-~/.cache}/denial-loong64)
@@ -442,6 +442,23 @@ stage_rust() {
   cargo build --release --target "$TARGET_TRIPLE" -p denial-portal
 }
 
+# 设置/Welcome 是独立的 GPUI 程序（denial-apps + gpui-touch），不属于
+# compositor 工作区，需要单独拉取源码并用同一套交叉环境编译。
+stage_settings() {
+  log "交叉编译 denial-settings（GPUI）"
+  rust_cross_env
+  local src toolchain
+  src=$("$DENIAL_ROOT/tools/denial-settings" source)
+  toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$DENIAL_ROOT/rust-toolchain.toml")
+  [ -n "$toolchain" ] || die "rust-toolchain.toml 未指定 channel"
+  ( cd "$src/denial-apps/apps/settings" && \
+    RUSTUP_TOOLCHAIN="$toolchain" CARGO_TARGET_DIR="$WORK/rust-settings" \
+      cargo build --release --target "$TARGET_TRIPLE" -j"$JOBS" )
+  [ -x "$WORK/rust-settings/$TARGET_TRIPLE/release/settings" ] || \
+    die "denial-settings 构建失败"
+}
+
+
 # 用与 stage_shell 相同的参数构建任意 Flutter 应用的 assets 与 libapp.so
 assemble_flutter_app() {
   local app=$1 output=$2
@@ -628,6 +645,16 @@ stage_payload() {
     chmod -R u=rwX,go=rX "$PAYLOAD/lib/denial/flutter/dart-sdk"
     ln -sfn ../lib/denial/flutter/dart-sdk/bin/dart "$PAYLOAD/bin/dart"
   fi
+  # 设置/Welcome：shell 通过 PATH 上的 denial-settings 启动
+  local settings_bin=$WORK/rust-settings/$TARGET_TRIPLE/release/settings
+  if [ -x "$settings_bin" ]; then
+    install -Dm755 "$settings_bin" "$PAYLOAD/lib/denial-apps/settings"
+    ln -sfn ../lib/denial-apps/settings "$PAYLOAD/bin/denial-settings"
+    for entry in org.denialwm.Settings org.denialwm.Welcome; do
+      install -Dm644 "$DENIAL_ROOT/settings/$entry.desktop" \
+        "$PAYLOAD/share/applications/$entry.desktop"
+    done
+  fi
   ( cd "$PAYLOAD" && find bin bundle lib -type f -print0 2>/dev/null \
       | sort -z | xargs -0 sha256sum > SHA256SUMS )
   tar -C "$WORK" -czf "$WORK/denial-linux-loong64.tar.gz" payload
@@ -642,12 +669,13 @@ for s in "$@"; do
     tool) stage_tool ;;
     shell) stage_shell ;;
     rust) stage_rust ;;
+    settings) stage_settings ;;
     apps) stage_apps ;;
     kit) stage_kit ;;
     payload) stage_payload ;;
     all)
       stage_env; stage_engine; stage_tool; stage_shell; stage_rust; \
-        stage_apps; stage_kit; stage_payload ;;
+        stage_settings; stage_apps; stage_kit; stage_payload ;;
     *) die "未知 stage: $s" ;;
   esac
 done
