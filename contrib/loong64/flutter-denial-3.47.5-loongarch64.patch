@@ -1861,19 +1861,6 @@ index e3427cb8..268bf8f8 100644
    deps = [ "${vma_vulkan_headers_dir}:vulkan_headers" ]
    public_configs = [ ":vulkan_memory_allocator_config" ]
  }
-diff --git a/engine/src/flutter/build/secondary/flutter/third_party/wuffs/BUILD.gn b/engine/src/flutter/build/secondary/flutter/third_party/wuffs/BUILD.gn
-index a78200b1..53f3ccbb 100644
---- a/engine/src/flutter/build/secondary/flutter/third_party/wuffs/BUILD.gn
-+++ b/engine/src/flutter/build/secondary/flutter/third_party/wuffs/BUILD.gn
-@@ -55,5 +55,7 @@ source_set("wuffs") {
-     "WUFFS_CONFIG__MODULE__LZW",
-   ]
- 
--  sources = [ "release/c/wuffs-v0.3.c" ]
-+  sources = [
-+  
-+  ]
- }
 diff --git a/engine/src/flutter/build/secondary/testing/gmock/BUILD.gn b/engine/src/flutter/build/secondary/testing/gmock/BUILD.gn
 index ecf49f0f..28948228 100644
 --- a/engine/src/flutter/build/secondary/testing/gmock/BUILD.gn
@@ -15229,10 +15216,9 @@ index 00000000..b9b51882
 +}
 diff --git a/engine/src/flutter/loong64/third_party_gn/libwebp/BUILD.gn b/engine/src/flutter/loong64/third_party_gn/libwebp/BUILD.gn
 new file mode 100644
-index 00000000..e211b063
 --- /dev/null
 +++ b/engine/src/flutter/loong64/third_party_gn/libwebp/BUILD.gn
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,51 @@
 +# libwebp — prebuilt from sysroot.
 +# Use plain lib names so each toolchain resolves from its own sysroot.
 +
@@ -15258,7 +15244,12 @@ index 00000000..e211b063
 +
 +source_set("libwebp") {
 +  sources = []
-+  all_dependent_configs = [ ":libwebp_link" ]
++  # Skia 的 WebP 解码（含动图）会调用 libwebpdemux，系统库场景下必须一并链接，
++  # 否则 libflutter_engine.so 会留下 WebPDemux* 未定义符号，设备端 dlopen 失败。
++  all_dependent_configs = [
++    ":libwebp_link",
++    ":libwebpdemux_link",
++  ]
 +  public_configs = [ ":libwebp_public" ]
 +}
 +
@@ -19672,24 +19663,6 @@ index 00000000..a26e8b81
 +source_set("vulkan_memory_allocator") {
 +  sources = []
 +  public_configs = [ ":vulkan_memory_allocator_public" ]
-+}
-diff --git a/engine/src/flutter/loong64/third_party_gn/wuffs/BUILD.gn b/engine/src/flutter/loong64/third_party_gn/wuffs/BUILD.gn
-new file mode 100644
-index 00000000..956d952b
---- /dev/null
-+++ b/engine/src/flutter/loong64/third_party_gn/wuffs/BUILD.gn
-@@ -0,0 +1,12 @@
-+# wuffs — use the single-file amalgamation in release/c/.
-+
-+config("wuffs_public") {
-+  include_dirs = [ "release/c" ]
-+}
-+
-+# wuffs amalgamation: a single .c file that covers the full library.
-+# Pick v0.4 (latest); stubs are also provided for v0.2/v0.3.
-+source_set("wuffs") {
-+  sources = [ "release/c/wuffs-v0.4.c" ]
-+  public_configs = [ ":wuffs_public" ]
 +}
 diff --git a/engine/src/flutter/loong64/third_party_gn/zlib/BUILD.gn b/engine/src/flutter/loong64/third_party_gn/zlib/BUILD.gn
 new file mode 100644

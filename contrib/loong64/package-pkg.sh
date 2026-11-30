@@ -114,12 +114,37 @@ EOF
   install -Dm644 /tmp/engine.sha256 "$share/libflutter_engine.so.sha256"
   echo "$engine_rev" > "$share/ENGINE_REVISION"
   echo "$flutter_rev" > "$share/FLUTTER_REVISION"
-  python3 - "$share" "$ARCHIVE/flutter-engine/manifest.json" "$engine_rev" <<'PY'
-import json, sys, os
-share, template, engine_rev = sys.argv[1], sys.argv[2], sys.argv[3]
+  python3 - "$share" "$ARCHIVE/flutter-engine/manifest.json" "$engine_rev" \
+      "$ENGINE_OUT/libflutter_engine.so" "$ENGINE_OUT/args.gn" <<'PY'
+import hashlib, json, os, subprocess, sys
+
+share, template, engine_rev, engine, args = sys.argv[1:6]
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 manifest = json.load(open(template))
 manifest["package"]["architecture"] = "loongarch64"
 manifest["generation"] = "flutter-3.47.5-engine-" + engine_rev[:8] + "-denial-r1-loong64"
+
+# 模板记录的是官方 x86_64 产物的哈希；loong64 包必须写回本次构建的真实值，
+# 否则包内 manifest 与实际引擎自相矛盾。
+artifacts = manifest.setdefault("artifacts", {})
+artifacts["libflutter_engine_sha256"] = sha256(engine)
+artifacts["gn_args_sha256"] = sha256(args)
+readelf = subprocess.run(["readelf", "-n", engine], capture_output=True, text=True)
+for line in readelf.stdout.splitlines():
+    if "Build ID:" in line:
+        artifacts["libflutter_engine_build_id"] = line.split("Build ID:", 1)[1].strip()
+        break
+icudtl = os.path.join(os.path.dirname(engine), "icudtl.dat")
+if os.path.exists(icudtl):
+    artifacts["icudtl_sha256"] = sha256(icudtl)
+
 json.dump(manifest, open(os.path.join(share, "manifest.json"), "w"), indent=2)
 PY
   sed -E 's#^(target_sysroot|custom_sysroot) = ".*"$#\1 = "@SYSROOT@"#' \
@@ -147,7 +172,8 @@ provides = denial-flutter-engine-abi=$ABI
 conflict = denial-flutter-engine-git
 depend = fontconfig
 depend = glibc
-depend = gcc-libs"
+depend = gcc-libs
+depend = libwebp"
 }
 
 stage_denial() {
