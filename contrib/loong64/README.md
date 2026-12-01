@@ -1,11 +1,12 @@
 # denial loongarch64 交叉编译
 
-在 x86-64 主机上为 **loongarch64** 交叉编译 denial v0.6.10，包含：
+在 x86-64 主机上为 **loongarch64** 交叉编译 denial v0.6.12，包含：
 
 - Flutter 引擎（`denialwm/flutter` 分支 `denial/3.47.5`）的 loong64 目标与 x86-64 host 工具
 - Dart shell（`libapp.so`，AOT）
 - Rust compositor（`deniald` / `denialctl` / `denial-portal`）
-- 最终 payload 与校验文件
+- Settings / Welcome、Polkit agent 与 `denial-plugins`（denial-apps 的 GPUI 工作区）
+- 插件构建套件、最终 payload 与 pacman 包
 
 ## 获取工具链与依赖
 
@@ -54,16 +55,21 @@ cd "$WORK/flutter" && gclient sync -D    # 需要 depot_tools
 ```bash
 ./contrib/loong64/build.sh all
 # 或分阶段
-./contrib/loong64/build.sh env engine tool shell rust settings apps kit payload
+./contrib/loong64/build.sh env engine tool shell rust settings kit payload
 ```
 
 路径覆盖：`WORK`、`SYSROOT`、`SYSROOT_URL`、`FLUTTER`、`FLUTTER_URL`、`GN`、`JOBS`。默认 `WORK=${XDG_CACHE_HOME:-~/.cache}/denial-loong64`。
 
 产物：`$WORK/payload`、`$WORK/denial-linux-loong64.tar.gz`；pacman 包用 `./contrib/loong64/package-pkg.sh` 生成到 `$WORK/pkgs`。
 
-`apps` 阶段交叉编译独立应用：`native_app`（runner，产物 `denial-app`）、`polkit_app` 与 `plugin_manager_app`，组成 `$WORK/apps/{polkit,plugin-manager}` bundle，并并入 payload（`lib/denial/`）与 `denial` 包。同时把 `packages/denial_plugin_manager` 交叉编成 loong64 AOT ELF（`$WORK/apps/plugin-manager-backend/denial-plugins.so`），随 `denial` 包安装为 `/usr/bin/denial-plugins`（`dartaotruntime` 包装脚本）。
+`settings` 阶段用同一套交叉环境、一次 `cargo build` 编译 denial-apps 中 Settings 的 Cargo 工作区（denial-apps + gpui-touch，版本锁见 `settings/SOURCE_LOCK.json`）：`settings`（Settings/Welcome，GPUI）、`polkit`（Polkit agent）与 `denial-plugins`（插件管理器命令）。产物在 `$WORK/rust-settings/<triple>/release/`，随 `denial-gfx8` 包装为：
 
-`settings` 阶段用同一套交叉环境编译独立的 GPUI 程序 `denial-settings`（denial-apps + gpui-touch，版本锁见 `settings/SOURCE_LOCK.json`），产物 `$WORK/rust-settings/<triple>/release/settings` 随 `denial` 包安装为 `/usr/lib/denial-apps/settings`，并提供 `/usr/bin/denial-settings`、`org.denialwm.{Settings,Welcome}.desktop` 与图标；shell 通过 PATH 上的 `denial-settings` 打开设置。
+- `/usr/lib/denial-apps/{settings,polkit}` 与 `/usr/bin/{denial-settings,denial-polkit-agent}` 链接
+- `/usr/lib/systemd/user/denial-polkit-agent.service`
+- `/usr/bin/denial-plugins` 与旁边的 `denial-plugins.installation.json`
+- `org.denialwm.{Settings,Welcome}.desktop`、图标与 `settings/SOURCE_LOCK.json`
+
+shell 通过 PATH 上的 `denial-settings` 打开设置。上游 0.6.12 已删除 Dart 版 `polkit_app` / `plugin_manager_app` / `native_app`，旧的 Dart 插件管理器后端与 AOT 编译流程不再使用。
 
 `kit` 阶段组装设备端插件构建套件：`contrib/loong64/prepare-plugin-kit` 把目标 Flutter SDK、引擎编译器（`gen_snapshot` / `impellerc` / `font-subset` / `const_finder`）、已编译的 `flutter_tools.snapshot` 与运行时包打进 `$WORK/apps/plugin-build-kit`，并构造精简的 loong64 Dart SDK（`$WORK/dart-sdk-loong64`）。安装后布局：
 
@@ -72,12 +78,17 @@ cd "$WORK/flutter" && gclient sync -D    # 需要 depot_tools
 - `/usr/bin/dart`：指向上述 SDK，供管理器从 `PATH` 发现
 - `/usr/lib/denial/flutter/.denial-ui-source.json`：与套件一致的运行时身份
 
-插件管理器首次 `apply` 时把套件复制到用户缓存并校验清单哈希，把 `flutter/bin/cache/dart-sdk` 与 `engine/out/<target>/dart-sdk` 链接到系统 Dart SDK，即可在设备上编译并应用第三方插件。
+0.6.12 起插件管理器是 Rust 程序（denial-apps `libraries/denial-plugins`），插件发现仍由 Dart 脚本 `packages/denial_plugin_discovery/discover.dart` 完成，随套件放在 `runtime/`，依赖的 analyzer 等包保留在 `tool-packages/`。首次 `apply` 时管理器把套件复制到用户缓存并校验清单哈希，把 `flutter/bin/cache/dart-sdk` 与 `engine/out/<target>/dart-sdk` 链接到系统 Dart SDK，即可在设备上编译并应用第三方插件。
 
 ## 关键改动
 
 - `contrib/loong64/flutter-denial-3.47.5-loongarch64.patch`：Flutter 引擎的 loong64 平台支持（GN 工具链、CPU 特性、Dart ABI、sysroot 处理等）。
 - `contrib/loong64/loong64-no-as-needed.patch`：loong64 链接使用 `--unresolved-symbols=ignore-in-object-files` 时，`--as-needed` 会把 ICU/expat 从 `DT_NEEDED` 丢弃，留下运行期未解析符号；补丁在其后恢复 `--no-as-needed`。
+- 上述 loong64 支持（含 no-as-needed）已提交在引擎分支 `loong64-cross-build` 中；两个补丁只用于从上游原始检出重建，`build.sh` 检测到检出已含 `linux-loong64` 平台时直接跳过。
+- `contrib/loong64/denial-apps-loong64.patch`：上游 `denial-plugins` 把构建套件平台硬编码为 `linux-x64` / `linux-arm64`，loong64 构建时由 `build.sh settings` 套用，接受 `linux-loong64`。
+- `contrib/loong64/dart-dartdev-loong64.patch`：Dart SDK 的 loong64 支持在 `dartdev` 里引用了随源码的 `hooks_runner` 不存在的 `Target.linuxLoong64`，导致 `dartdev`（`dart pub`）快照编不出来；去掉该引用后设备端才有 `pub` 可用。
+- `contrib/loong64/dart-code-assets-loong64.patch`：`code_assets` 的架构映射不认识 `Abi.linuxLoong64`，`dartdev` 启动时 `Architecture.current` 空指针，补上映射。
+- 套件内 Dart SDK 的 `bin/dart` 解析自身符号链接，子命令（`pub` 等）交给 `dartdev.dart.snapshot`，其余交给 `dartvm`。
 - `contrib/loong64/flutter_tools-pubspec_overrides.yaml`：`code_assets` 使用 loong64 分支。
 - `compositor/src/bin/deniald/plugin_bundle.rs`：插件平台字符串增加 `linux-loong64`。
 - Rust 链接需 `-Wl,--unresolved-symbols=ignore-in-object-files`：`__tls_get_addr` 只由 `ld-linux-loongarch-lp64d.so.1` 提供。
@@ -100,11 +111,9 @@ DENIAL_SHELL_PROFILE=mobile bin/deniald \
 
 ## 已知限制
 
-- `settings`（GPUI）与插件 bundle 不在 payload 范围内。
+- payload 是免安装运行目录；pacman 包（`denial`）另行安装 Settings、Polkit agent、`denial-plugins` 与构建套件。
 - 预编译 payload 与引擎产物见对应 tag 的 Release 附件。
 - sysroot 中的 ICU 头为 80、库为 78。引擎按引擎内 ICU 80 头编译，因此 `stage_engine` 会用引擎自带的 ICU 80 源码交叉编译 loong64 共享库（`$WORK/icu80`，安装进 sysroot 供链接）。ICU 数据由 Dart/Flutter 启动时通过 `udata_setCommonData` 注入 `icudtl.dat`，所以只携带 ICU 的 stubdata。产物 `libicuuc.so.80` / `libicui18n.so.80` / `libicudata.so.80` 随 `denial-flutter-engine` 安装到 `/usr/lib/denial/flutter/lib`，并通过 `/etc/ld.so.conf.d/denial-flutter-engine.conf` 注册。
-- `denial-polkit-agent` 需要 sysroot 中的 `polkit-agent-1` / `polkit-gobject-1`（Devel 版含头文件与 pkg-config）。可从 Debian sid 的 loong64 包补齐：下载 `libpolkit-gobject-1-0`、`libpolkit-agent-1-0`、`libpolkit-gobject-1-dev`、`libpolkit-agent-1-dev`（`https://deb.debian.org/debian/pool/main/p/policykit-1/`），解包后把 `usr/include/polkit-1` 拷到 `$SYSROOT/usr/include`、`usr/lib/loongarch64-linux-gnu/libpolkit-*` 拷到 `$SYSROOT/usr/lib`，并把 `.pc` 的 `libdir` 改为 `${prefix}/lib`。缺少时 `apps` 阶段会跳过该后端（polkit 弹窗 bundle 仍会构建）。
 - 5 个内置插件（clock/desktop/launcher/pets/top_bar）由 `dart_shell` 直接依赖并编入 `libapp.so`，无需单独打包；第三方插件由 `kit` 阶段提供的构建套件在设备端编译。
-- 设备端 Dart SDK 由引擎源码构建（3.13.1）。交叉构建出的 `bin/dart` 启动器不可用，安装时替换为 `dartvm` 包装脚本；`dartdev`（`pub`）与 `dds` 未包含，插件构建不需要。
-- 插件管理器后端的 AOT 管线：host 侧用引擎自建的 `frontend_server_aot.dart.snapshot` 编译 kernel（必须 `--target=vm` + `--platform $TARGET_OUT/vm_platform.dill`；用 `flutter_patched_sdk` 会缺 `dart:_builtin`，`dartaotruntime` 启动报错），再用交叉 `gen_snapshot_product_linux_loong64` 产出 app-aot-elf，由 loong64 `dartaotruntime` 运行。引擎内 Dart 为 3.13.1，与官方 SDK 3.13.x 编出的 kernel 不兼容，必须用引擎自己的前端。
+- 设备端 Dart SDK 由引擎源码构建（3.13.1）。交叉构建出的 `bin/dart` 启动器不可用，安装时替换为分发脚本：子命令走 `dartdev.dart.snapshot`（`pub` 必需），其余走 `dartvm`；`dds` 未包含，插件构建不需要。
 - `kit` 内的 `flutter_tools.snapshot` 用宿主 `dartvm`（同源 3.13.1）以 `--snapshot-kind=kernel` 生成，kernel 与架构无关；`flutter assemble` 已在 qemu 下用套件产物验证可产出 loong64 `libapp.so`。

@@ -10,6 +10,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +32,9 @@ const INTERFACE_NAME: &str = "org.freedesktop.impl.portal.Settings";
 const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 const COLOR_SCHEME_KEY: &str = "color-scheme";
 const ACCENT_COLOR_KEY: &str = "accent-color";
+const ICON_THEME_KEY: &str = "icon-theme";
+/// Denial 的默认图标主题；gsettings 不可用时回退到它。
+const DEFAULT_ICON_THEME: &str = "Adwaita";
 /// Denial's Polkit agent, which also draws Access requests.
 const DEFAULT_DIALOG_PROGRAM: &str = "/usr/lib/denial-apps/polkit";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,6 +70,7 @@ impl SettingsInterface {
             match key {
                 COLOR_SCHEME_KEY => return Ok(OwnedValue::from(snapshot.portal_color_scheme)),
                 ACCENT_COLOR_KEY => return Ok(accent_color_value(snapshot.accent_color)),
+                ICON_THEME_KEY => return Ok(icon_theme_value()),
                 _ => {}
             }
         }
@@ -91,6 +96,7 @@ impl SettingsInterface {
                     ACCENT_COLOR_KEY.to_owned(),
                     accent_color_value(snapshot.accent_color),
                 ),
+                (ICON_THEME_KEY.to_owned(), icon_theme_value()),
             ]),
         )])
     }
@@ -121,6 +127,25 @@ impl SettingsInterface {
 fn accent_color_value(accent: denial_core::portal_protocol::DesktopAccentColor) -> OwnedValue {
     OwnedValue::try_from(Structure::from(accent.portal_value()))
         .expect("an owned f64 accent structure is always representable")
+}
+
+/// Qt 应用通过 `org.freedesktop.appearance/icon-theme` 选择图标主题；
+/// Denial 没有自己的图标主题设置，跟随 gsettings。
+fn icon_theme_value() -> OwnedValue {
+    OwnedValue::try_from(zbus::zvariant::Value::from(icon_theme()))
+        .expect("an icon theme name is always representable")
+}
+
+fn icon_theme() -> String {
+    Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().trim_matches('\'').to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_ICON_THEME.to_owned())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

@@ -1,0 +1,31 @@
+diff --git a/pkgs/code_assets/lib/src/code_assets/architecture.dart b/pkgs/code_assets/lib/src/code_assets/architecture.dart
+index 6fa35f0..f3879c3 100644
+--- a/pkgs/code_assets/lib/src/code_assets/architecture.dart
++++ b/pkgs/code_assets/lib/src/code_assets/architecture.dart
+@@ -26,6 +26,10 @@ final class Architecture {
+   /// The [IA-32](https://en.wikipedia.org/wiki/IA-32) architecture.
+   static const Architecture ia32 = Architecture._('ia32');
+ 
++  /// The [LoongArch](https://en.wikipedia.org/wiki/LoongArch) 64 bit
++  /// architecture.
++  static const Architecture loong64 = Architecture._('loong64');
++
+   /// The [RISC-V](https://en.wikipedia.org/wiki/RISC-V) 32 bit architecture.
+   static const Architecture riscv32 = Architecture._('riscv32');
+ 
+@@ -40,6 +44,7 @@ final class Architecture {
+     arm,
+     arm64,
+     ia32,
++    loong64,
+     riscv32,
+     riscv64,
+     x64,
+@@ -60,6 +65,7 @@ final class Architecture {
+     Abi.linuxArm: Architecture.arm,
+     Abi.linuxArm64: Architecture.arm64,
+     Abi.linuxIA32: Architecture.ia32,
++    Abi.linuxLoong64: Architecture.loong64,
+     Abi.linuxRiscv32: Architecture.riscv32,
+     Abi.linuxRiscv64: Architecture.riscv64,
+     Abi.linuxX64: Architecture.x64,

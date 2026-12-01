@@ -1,0 +1,38 @@
+diff --git a/libraries/denial-plugins/src/builder.rs b/libraries/denial-plugins/src/builder.rs
+index b4373d8..24f2892 100644
+--- a/libraries/denial-plugins/src/builder.rs
++++ b/libraries/denial-plugins/src/builder.rs
+@@ -145,7 +145,7 @@ pub fn build(
+     progress: &dyn Fn(&str),
+ ) -> Result<Map> {
+     validate_id(id)?;
+-    if !["linux-x64", "linux-arm64"].contains(&request.platform) {
++    if !["linux-x64", "linux-arm64", "linux-loong64"].contains(&request.platform) {
+         return fail("Unsupported target platform");
+     }
+     if !is_word(request.engine_target) {
+diff --git a/libraries/denial-plugins/src/progress.rs b/libraries/denial-plugins/src/progress.rs
+index db21754..91ab43e 100644
+--- a/libraries/denial-plugins/src/progress.rs
++++ b/libraries/denial-plugins/src/progress.rs
+@@ -59,6 +59,7 @@ fn started_target(line: &str) -> Option<String> {
+             | "aot_elf_release"
+             | "release_bundle_linux-x64_assets"
+             | "release_bundle_linux-arm64_assets"
++            | "release_bundle_linux-loong64_assets"
+     );
+     known.then(|| target.to_owned())
+ }
+diff --git a/libraries/denial-plugins/src/tools.rs b/libraries/denial-plugins/src/tools.rs
+index 37f1498..41f9b4c 100644
+--- a/libraries/denial-plugins/src/tools.rs
++++ b/libraries/denial-plugins/src/tools.rs
+@@ -548,7 +548,7 @@ impl Kit {
+         let constraint = text(&manifest, "dartConstraint").unwrap_or("");
+         let target = text(&manifest, "engineTarget").unwrap_or("");
+         if manifest.get("schema").and_then(Value::as_i64) != Some(1)
+-            || !["linux-x64", "linux-arm64"].contains(&platform)
++            || !["linux-x64", "linux-arm64", "linux-loong64"].contains(&platform)
+             || expected.is_empty()
+             || constraint.is_empty()
+             || !is_word(target)

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# denial v0.6.10 loongarch64 交叉编译脚本（在 x86-64 主机上编译出 loong64 产物）
+# denial v0.6.12 loongarch64 交叉编译脚本（在 x86-64 主机上编译出 loong64 产物）
 #
 # 用法:
 #   ./contrib/loong64/build.sh <stage> [stage...]
-#   stage: env | engine | tool | shell | rust | settings | apps | kit | payload | all
+#   stage: env | engine | tool | shell | rust | settings | kit | payload | all
 #
 # 可覆盖的环境变量:
 #   WORK           构建根目录            (默认 ${XDG_CACHE_HOME:-~/.cache}/denial-loong64)
@@ -195,13 +195,53 @@ stage_engine() {
   # dart 源码需要 package_config.json（gclient 钩子同样被跳过）
   ( cd "$FLUTTER/engine/src/flutter/third_party/dart" && \
     "$WORK/tool-dart-sdk/dart-sdk/bin/dart" pub get >/dev/null )
-  if ! git -C "$FLUTTER" apply --reverse --check \
-      "$DENIAL_ROOT/contrib/loong64/flutter-denial-3.47.5-loongarch64.patch" >/dev/null 2>&1; then
-    git -C "$FLUTTER" apply "$DENIAL_ROOT/contrib/loong64/flutter-denial-3.47.5-loongarch64.patch"
+  # loong64 支持（含 no-as-needed）已提交在 loong64-cross-build 分支里；这两个
+  # 补丁只用于从上游原始检出重建，检出已带该提交时应用全量 diff 必然冲突。
+  if ! grep -q "linux-loong64" "$FLUTTER/packages/flutter_tools/lib/src/build_info.dart"; then
+    if ! git -C "$FLUTTER" apply --reverse --check \
+        "$DENIAL_ROOT/contrib/loong64/flutter-denial-3.47.5-loongarch64.patch" >/dev/null 2>&1; then
+      git -C "$FLUTTER" apply "$DENIAL_ROOT/contrib/loong64/flutter-denial-3.47.5-loongarch64.patch"
+    fi
+    if ! git -C "$FLUTTER" apply --reverse --check \
+        "$DENIAL_ROOT/contrib/loong64/loong64-no-as-needed.patch" >/dev/null 2>&1; then
+      git -C "$FLUTTER" apply "$DENIAL_ROOT/contrib/loong64/loong64-no-as-needed.patch"
+    fi
   fi
-  if ! git -C "$FLUTTER" apply --reverse --check \
-      "$DENIAL_ROOT/contrib/loong64/loong64-no-as-needed.patch" >/dev/null 2>&1; then
-    git -C "$FLUTTER" apply "$DENIAL_ROOT/contrib/loong64/loong64-no-as-needed.patch"
+  # Dart 的 loong64 支持在 dartdev 里引用了 hooks_runner 不存在的 linuxLoong64，
+  # dartdev（dart pub）的快照因此编不出来，设备端插件构建需要它。
+  local dart_repo=$FLUTTER/engine/src/flutter/third_party/dart
+  if git -C "$dart_repo" rev-parse --git-dir >/dev/null 2>&1 && \
+     ! git -C "$dart_repo" apply --reverse --check \
+       "$DENIAL_ROOT/contrib/loong64/dart-dartdev-loong64.patch" >/dev/null 2>&1; then
+    git -C "$dart_repo" apply "$DENIAL_ROOT/contrib/loong64/dart-dartdev-loong64.patch"
+  fi
+  # code_assets 不认识 loong64，dartdev 启动时 Architecture.current 会空指针
+  local native_repo=$dart_repo/third_party/pkg/native
+  if git -C "$native_repo" rev-parse --git-dir >/dev/null 2>&1 && \
+     ! git -C "$native_repo" apply --reverse --check \
+       "$DENIAL_ROOT/contrib/loong64/dart-code-assets-loong64.patch" >/dev/null 2>&1; then
+    git -C "$native_repo" apply "$DENIAL_ROOT/contrib/loong64/dart-code-assets-loong64.patch"
+  fi
+  # dartdev 依赖的 devtools_shared 正常由 gclient 的 CIPD 钩子提供；--nohooks 检出
+  # 里只有占位文件，dartdev（pub）因此编不出来。按 Dart DEPS 钉住的修订补全。
+  local devtools_shared=$dart_repo/third_party/devtools/devtools_shared
+  if [ ! -f "$devtools_shared/lib/devtools_extensions_io.dart" ]; then
+    local devtools_rev
+    devtools_rev=$(sed -n 's/.*"devtools_rev": "\([0-9a-f]\{40\}\)".*/\1/p' \
+      "$dart_repo/DEPS" | head -1)
+    [ -n "$devtools_rev" ] || die "无法从 Dart DEPS 读取 devtools_rev"
+    local devtools_src=$WORK/devtools-src
+    rm -rf "$devtools_src"
+    git clone --filter=blob:none --no-checkout \
+      https://github.com/flutter/devtools.git "$devtools_src" >/dev/null 2>&1 || \
+      die "克隆 flutter/devtools 失败"
+    git -C "$devtools_src" sparse-checkout init --cone >/dev/null 2>&1 || true
+    git -C "$devtools_src" sparse-checkout set packages/devtools_shared >/dev/null 2>&1 || true
+    git -C "$devtools_src" checkout "$devtools_rev" >/dev/null 2>&1 || \
+      die "devtools 检出 $devtools_rev 失败"
+    rm -rf "$devtools_shared/lib"
+    cp -r "$devtools_src/packages/devtools_shared/lib" "$devtools_shared/lib"
+    cp "$devtools_src/packages/devtools_shared/pubspec.yaml" "$devtools_shared/pubspec.yaml"
   fi
   mkdir -p "$FLUTTER/packages/flutter_tools"
   cp "$DENIAL_ROOT/contrib/loong64/flutter_tools-pubspec_overrides.yaml" \
@@ -249,9 +289,11 @@ stage_engine() {
       gen_snapshot dartaotruntime flutter_patched_sdk \
       flutter/shell/platform/linux:publish_headers_linux )
 
-  # 设备端插件构建需要目标架构的 Dart SDK、dartvm 与 font-subset。dds/dartdev
-  # 的 AOT 快照与 SDK API 不匹配（已知无害失败），用 -k 0 保留其余产物。
-  ninja -C "$TARGET_OUT" -k 0 -j"$JOBS" dart_sdk dartvm font-subset || true
+  # 设备端插件构建需要目标架构的 Dart SDK、dartvm 与 font-subset；插件发现
+  # 用的 analyzer 还需要 sky_engine 包的源码，否则 dart:core 会解析成缺失。
+  # 其余个别目标（如 dds）偶发失败时用 -k 0 保留其余产物。
+  ninja -C "$TARGET_OUT" -k 0 -j"$JOBS" dart_sdk dartvm font-subset \
+      flutter/sky/packages/sky_engine:sky_engine || true
   [ -x "$TARGET_OUT/dartvm" ] && [ -f "$TARGET_OUT/dart-sdk/lib/core/core.dart" ] || \
     die "目标 Dart SDK 构建失败: $TARGET_OUT/dart-sdk"
 
@@ -442,110 +484,29 @@ stage_rust() {
   cargo build --release --target "$TARGET_TRIPLE" -p denial-portal
 }
 
-# 设置/Welcome 是独立的 GPUI 程序（denial-apps + gpui-touch），不属于
-# compositor 工作区，需要单独拉取源码并用同一套交叉环境编译。
+# 设置/Welcome（GPUI）、Polkit agent 与插件管理器命令是 denial-apps 中
+# Settings 的同一个 Cargo 工作区，不属于 compositor 工作区，需要单独拉取
+# 源码并用同一套交叉环境、一次 cargo 编译出三个程序。
 stage_settings() {
-  log "交叉编译 denial-settings（GPUI）"
+  log "交叉编译 Settings / Polkit / 插件管理器（denial-apps GPUI）"
   rust_cross_env
-  local src toolchain
+  local src toolchain rel
   src=$("$DENIAL_ROOT/tools/denial-settings" source)
+  # 上游插件管理器只认 linux-x64/linux-arm64 套件平台，loong64 构建时套用本地补丁
+  if ! git -C "$src/denial-apps" apply --reverse --check \
+      "$DENIAL_ROOT/contrib/loong64/denial-apps-loong64.patch" >/dev/null 2>&1; then
+    git -C "$src/denial-apps" apply "$DENIAL_ROOT/contrib/loong64/denial-apps-loong64.patch"
+  fi
   toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$DENIAL_ROOT/rust-toolchain.toml")
   [ -n "$toolchain" ] || die "rust-toolchain.toml 未指定 channel"
   ( cd "$src/denial-apps/apps/settings" && \
     RUSTUP_TOOLCHAIN="$toolchain" CARGO_TARGET_DIR="$WORK/rust-settings" \
-      cargo build --release --target "$TARGET_TRIPLE" -j"$JOBS" )
-  [ -x "$WORK/rust-settings/$TARGET_TRIPLE/release/settings" ] || \
-    die "denial-settings 构建失败"
-}
-
-
-# 用与 stage_shell 相同的参数构建任意 Flutter 应用的 assets 与 libapp.so
-assemble_flutter_app() {
-  local app=$1 output=$2
-  # 检出内 HEAD 与 stamp 不一致会让 flutter 包装脚本尝试联网 pub upgrade，
-  # 这里直接用已有快照，避免离线/受限网络下卡住
-  if [ -f "$FLUTTER/bin/cache/flutter_tools.snapshot" ]; then
-    echo "$(git -C "$FLUTTER" rev-parse HEAD):" > "$FLUTTER/bin/cache/flutter_tools.stamp"
-    ensure_flutter_version
-  fi
-  ( cd "$DENIAL_ROOT/$app" && \
-    "$FLUTTER/bin/flutter" pub get >/dev/null && \
-    "$FLUTTER/bin/flutter" assemble \
-      --local-engine-src-path="$VIEW" \
-      --local-engine=denial_linux_loong64_release \
-      --local-engine-host=denial_host_release \
-      --suppress-analytics --resource-pool-size=10 \
-      --output="$output" \
-      -dTargetFile=lib/main.dart -dBuildMode=release \
-      -dTargetPlatform=linux-loong64 -dDartObfuscation=false \
-      -dTrackWidgetCreation=true -dTreeShakeIcons=false \
-      release_bundle_linux-loong64_assets )
-}
-
-# 组装 denial-app 运行的应用 bundle（polkit / 插件管理器）
-compose_app_bundle() {
-  local output=$1 assembly=$2 runner=$3
-  rm -rf "$output"
-  mkdir -p "$output/lib" "$output/data/flutter_assets"
-  install -m755 "$RUST_TARGET_DIR/$TARGET_TRIPLE/release/denial-app" "$output/$runner"
-  install -m755 "$assembly/lib/libapp.so" "$output/lib/"
-  install -m755 "$TARGET_OUT/libflutter_engine.so" "$output/lib/"
-  install -m644 "$ENGINE_SRC/flutter/third_party/icu/flutter/icudtl.dat" "$output/data/"
-  cp -a "$assembly/flutter_assets/." "$output/data/flutter_assets/"
-}
-
-# 用 host 上运行的 frontend_server 生成 kernel（目标 vm，平台 dill 用引擎自建的
-# vm_platform.dill），再用交叉 gen_snapshot 产出 loong64 AOT ELF。
-# 不能用 flutter_patched_sdk：它没有 dart:_builtin/dart:cli，dartaotruntime
-# 启动时会报 "library 'dart:_builtin' not found"。
-compile_plugin_backend() {
-  local out=$1
-  log "编译插件管理器后端 (denial-plugins AOT)"
-  local pkg=$DENIAL_ROOT/packages/denial_plugin_manager
-  ensure_tool_dart
-  if [ ! -f "$pkg/.dart_tool/package_config.json" ]; then
-    ( cd "$pkg" && "$WORK/tool-dart-sdk/dart-sdk/bin/dart" pub get )
-  fi
-  local fs=$WORK/plugin-backend.dill
-  printf 'compile %s\n' "$pkg/bin/denial_plugins.dart" | \
-    "$HOST_OUT/dartaotruntime" "$HOST_OUT/gen/frontend_server_aot.dart.snapshot" \
-      --sdk-root "$TARGET_OUT/" \
-      --platform "$TARGET_OUT/vm_platform.dill" \
-      --target=vm --no-print-incremental-dependencies \
-      --packages "$pkg/.dart_tool/package_config.json" \
-      --output-dill "$fs" --aot --tfa --target-os linux --verbosity=error \
-      > "$WORK/plugin-backend.log" 2>&1 || die "frontend_server 失败: $WORK/plugin-backend.log"
-  [ -f "$fs" ] || die "未生成 kernel: $fs"
-  "$HOST_OUT/gen_snapshot_product_linux_loong64" --deterministic \
-    --snapshot-kind=app-aot-elf --elf="$out" --strip "$fs" \
-    > "$WORK/plugin-backend-snapshot.log" 2>&1 || die "gen_snapshot 失败: $WORK/plugin-backend-snapshot.log"
-}
-
-stage_apps() {
-  log "编译独立应用（denial-app / polkit / 插件管理器）"
-  rust_cross_env
-  ( cd "$DENIAL_ROOT" && \
-    cargo build --release --target "$TARGET_TRIPLE" --locked \
-      --manifest-path native_app/Cargo.toml )
-  # polkit 认证后端依赖 sysroot 中的 polkit 库；缺失时跳过（弹窗仍可构建）
-  if pkg-config --exists polkit-agent-1 polkit-gobject-1; then
-    ( cd "$DENIAL_ROOT/compositor" && \
-      cargo build --release --target "$TARGET_TRIPLE" -p denial-polkit-agent )
-  else
-    log "sysroot 缺少 polkit-agent-1/polkit-gobject-1，跳过 denial-polkit-agent"
-  fi
-
-  mkdir -p "$APPS_OUT"
-  assemble_flutter_app polkit_app "$APPS_OUT/polkit-assembly"
-  compose_app_bundle "$APPS_OUT/polkit" "$APPS_OUT/polkit-assembly" denial-app
-  assemble_flutter_app plugin_manager_app "$APPS_OUT/plugin-manager-assembly"
-  compose_app_bundle "$APPS_OUT/plugin-manager" \
-    "$APPS_OUT/plugin-manager-assembly" denial-plugin-manager
-  # 插件管理器后端：Dart 源码交叉编成 loong64 AOT ELF，由 dartaotruntime 执行
-  local backend=$APPS_OUT/plugin-manager-backend/denial-plugins.so
-  mkdir -p "$(dirname "$backend")"
-  compile_plugin_backend "$backend"
-  file "$APPS_OUT/polkit/denial-app" "$APPS_OUT/plugin-manager/denial-plugin-manager" "$backend"
+      cargo build --release --locked --target "$TARGET_TRIPLE" -j"$JOBS" \
+        -p settings -p polkit -p denial-plugins )
+  rel=$WORK/rust-settings/$TARGET_TRIPLE/release
+  for b in settings polkit denial-plugins; do
+    [ -x "$rel/$b" ] || die "denial-apps 构建缺少 $rel/$b"
+  done
 }
 
 
@@ -572,8 +533,22 @@ stage_kit() {
   install -m755 "$t/dart-sdk/bin/dartaotruntime" "$DART_SDK_OUT/bin/dartaotruntime"
   install -m755 "$t/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot" \
     "$DART_SDK_OUT/bin/snapshots/"
+  # dartdev 提供 pub 等子命令；插件构建在设备上要 `pub get`
+  [ -f "$t/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot" ] || \
+    die "缺少 dartdev 快照: $t/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot（先运行 engine）"
+  install -m755 "$t/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot" \
+    "$DART_SDK_OUT/bin/snapshots/"
   install -m644 "$t/dart-sdk/version" "$DART_SDK_OUT/version"
-  printf '#!/bin/sh\nexec "$(dirname "$0")/dartvm" "$@"\n' > "$DART_SDK_OUT/bin/dart"
+  # PATH 上的 dart 是指向本脚本的符号链接；子命令交给 dartdev，脚本/选项交给 dartvm
+  cat > "$DART_SDK_OUT/bin/dart" <<'SH'
+#!/bin/sh
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+case "$1" in
+  pub|create|compile|doc|fix|format|analyze|run|test|build|serve|devtools|install|upgrade|downgrade)
+    exec "$root/bin/dartaotruntime" "$root/bin/snapshots/dartdev_aot.dart.snapshot" "$@" ;;
+esac
+exec "$root/bin/dartvm" "$@"
+SH
   chmod 755 "$DART_SDK_OUT/bin/dart"
 
   rm -rf "$KIT_OUT"
@@ -605,33 +580,27 @@ stage_payload() {
     [ -f "$SYSROOT/usr/lib/$f" ] && install -m755 "$SYSROOT/usr/lib/$f" "$PAYLOAD/bundle/lib/"
   done
 
-  # 独立应用（缺阶段产物时跳过，保持 payload 可用）
-  if [ -x "$rel/denial-app" ]; then
-    install -m755 "$rel/denial-app" "$PAYLOAD/bin/"
-    if [ -f "$APPS_OUT/polkit/denial-app" ]; then
-      mkdir -p "$PAYLOAD/lib/denial"
-      cp -a "$APPS_OUT/polkit" "$PAYLOAD/lib/denial/polkit"
-      chmod -R u=rwX,go=rX "$PAYLOAD/lib/denial/polkit"
-    fi
-    [ -x "$rel/denial-polkit-agent" ] && install -m755 "$rel/denial-polkit-agent" "$PAYLOAD/bin/"
-    if [ -f "$APPS_OUT/plugin-manager/denial-plugin-manager" ]; then
-      cp -a "$APPS_OUT/plugin-manager" "$PAYLOAD/lib/denial/plugin-manager"
-      chmod -R u=rwX,go=rX "$PAYLOAD/lib/denial/plugin-manager"
-    fi
-    # 插件管理器后端：AOT ELF + dartaotruntime 包装脚本 + 安装描述
-    if [ -f "$APPS_OUT/plugin-manager-backend/denial-plugins.so" ]; then
-      install -Dm755 "$APPS_OUT/plugin-manager-backend/denial-plugins.so" \
-        "$PAYLOAD/lib/denial/plugin-manager/denial-plugins.so"
-      install -Dm755 "$DENIAL_ROOT/contrib/loong64/denial-plugins" "$PAYLOAD/bin/denial-plugins"
-      # 后端实际由 dartaotruntime 运行，安装元数据必须放在它旁边
-      printf '%s\n' '{"schema":1,"buildKit":"../lib/denial/plugin-build-kit","denialctl":"denialctl"}' \
-        > "$PAYLOAD/bin/denial-plugins.installation.json"
-      printf '%s\n' '{"schema":1,"backend":"../../../bin/denial-plugins"}' \
-        > "$PAYLOAD/lib/denial/plugin-manager/denial-plugin-manager.installation.json"
-      chmod 644 "$PAYLOAD/bin/denial-plugins.installation.json" \
-        "$PAYLOAD/lib/denial/plugin-manager/denial-plugin-manager.installation.json"
-    fi
-  fi
+  # Settings / Welcome、Polkit agent 与插件管理器命令：denial-apps 中
+  # Settings 的同一 Cargo 工作区（先运行 settings 阶段）
+  local apps=$WORK/rust-settings/$TARGET_TRIPLE/release
+  for b in settings polkit denial-plugins; do
+    [ -x "$apps/$b" ] || die "缺少 $apps/$b（先运行 settings 阶段）"
+  done
+  install -Dm755 "$apps/settings" "$PAYLOAD/lib/denial-apps/settings"
+  ln -sfn ../lib/denial-apps/settings "$PAYLOAD/bin/denial-settings"
+  install -Dm755 "$apps/polkit" "$PAYLOAD/lib/denial-apps/polkit"
+  ln -sfn ../lib/denial-apps/polkit "$PAYLOAD/bin/denial-polkit-agent"
+  install -Dm644 "$DENIAL_ROOT/packaging/denial-polkit-agent.service" \
+    "$PAYLOAD/lib/systemd/user/denial-polkit-agent.service"
+  for entry in org.denialwm.Settings org.denialwm.Welcome; do
+    install -Dm644 "$DENIAL_ROOT/settings/$entry.desktop" \
+      "$PAYLOAD/share/applications/$entry.desktop"
+  done
+  install -Dm755 "$apps/denial-plugins" "$PAYLOAD/bin/denial-plugins"
+  printf '%s\n' '{"schema":1,"buildKit":"../lib/denial/plugin-build-kit","denialctl":"denialctl"}' \
+    > "$PAYLOAD/bin/denial-plugins.installation.json"
+  chmod 644 "$PAYLOAD/bin/denial-plugins.installation.json"
+
   # 插件构建套件与设备端 Dart SDK（apply 时由插件管理器使用）
   if [ -d "$KIT_OUT" ]; then
     install -d "$PAYLOAD/lib/denial"
@@ -644,16 +613,6 @@ stage_payload() {
     cp -a "$DART_SDK_OUT" "$PAYLOAD/lib/denial/flutter/dart-sdk"
     chmod -R u=rwX,go=rX "$PAYLOAD/lib/denial/flutter/dart-sdk"
     ln -sfn ../lib/denial/flutter/dart-sdk/bin/dart "$PAYLOAD/bin/dart"
-  fi
-  # 设置/Welcome：shell 通过 PATH 上的 denial-settings 启动
-  local settings_bin=$WORK/rust-settings/$TARGET_TRIPLE/release/settings
-  if [ -x "$settings_bin" ]; then
-    install -Dm755 "$settings_bin" "$PAYLOAD/lib/denial-apps/settings"
-    ln -sfn ../lib/denial-apps/settings "$PAYLOAD/bin/denial-settings"
-    for entry in org.denialwm.Settings org.denialwm.Welcome; do
-      install -Dm644 "$DENIAL_ROOT/settings/$entry.desktop" \
-        "$PAYLOAD/share/applications/$entry.desktop"
-    done
   fi
   ( cd "$PAYLOAD" && find bin bundle lib -type f -print0 2>/dev/null \
       | sort -z | xargs -0 sha256sum > SHA256SUMS )
@@ -670,12 +629,11 @@ for s in "$@"; do
     shell) stage_shell ;;
     rust) stage_rust ;;
     settings) stage_settings ;;
-    apps) stage_apps ;;
     kit) stage_kit ;;
     payload) stage_payload ;;
     all)
       stage_env; stage_engine; stage_tool; stage_shell; stage_rust; \
-        stage_settings; stage_apps; stage_kit; stage_payload ;;
+        stage_settings; stage_kit; stage_payload ;;
     *) die "未知 stage: $s" ;;
   esac
 done

@@ -1,0 +1,12 @@
+diff --git a/pkg/dartdev/lib/src/commands/compile.dart b/pkg/dartdev/lib/src/commands/compile.dart
+index cc6f73d3..9f7f521a 100644
+--- a/pkg/dartdev/lib/src/commands/compile.dart
++++ b/pkg/dartdev/lib/src/commands/compile.dart
+@@ -1171,7 +1171,6 @@ For example: dart compile $name --packages=/tmp/pkgs.json main.dart''',
+   static final supportedTargetPlatforms = <Target>{
+     Target.linuxArm,
+     Target.linuxArm64,
+-    Target.linuxLoong64,
+     Target.linuxRiscv64,
+     Target.linuxX64,
+   };

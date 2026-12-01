@@ -12,13 +12,14 @@ SYSROOT=${SYSROOT:-$WORK/sysroot}
 ENGINE_OUT=${ENGINE_OUT:-$FLUTTER/engine/src/flutter/out/denial_linux_loong64_release}
 RUST_REL=${RUST_REL:-$WORK/rust/loongarch64-unknown-linux-gnu/release}
 SHELL_OUT=${SHELL_OUT:-$WORK/shell-assembly}
-APPS_OUT=${APPS_OUT:-$WORK/apps}
-SETTINGS_BIN=${SETTINGS_BIN:-$WORK/rust-settings/loongarch64-unknown-linux-gnu/release/settings}
-PKGVER=${1:-0.6.10}
+# Settings / Polkit / denial-plugins 是 denial-apps 中同一 Cargo 工作区的产物
+APPS_REL=${APPS_REL:-$WORK/rust-settings/loongarch64-unknown-linux-gnu/release}
+PKGNAME=${PKGNAME:-denial}
+PKGVER=${1:-0.6.12}
 PKGREL=1
 # Arch Linux Loong 使用 loong64；AOSC 等发行版可设 ARCH=loongarch64
 ARCH=${ARCH:-loong64}
-ABI=3.47.5.denial2
+ABI=3.47.5.denial3
 OUT=$WORK/pkgs
 ARCHIVE=$DENIAL_ROOT/packaging/arch
 META=$DENIAL_ROOT/prebuilt/flutter-engine/linux-x64-release
@@ -26,6 +27,7 @@ META=$DENIAL_ROOT/prebuilt/flutter-engine/linux-x64-release
 SIZE=0
 BUILDDATE=$(date +%s)
 log() { printf '\n=== %s ===\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 finish_package() { # $1=root $2=pkgname $3=pkgver $4=pkgdesc $5=extra_pkginfo
   local root=$1 name=$2 ver=$3 desc=$4 extra=$5
@@ -76,11 +78,6 @@ stage_engine() {
     install -d "$root/usr/bin"
     ln -sfn ../lib/denial/flutter/dart-sdk/bin/dart "$root/usr/bin/dart"
   fi
-  # 插件后端由 dartaotruntime 运行，其安装元数据必须与运行时同目录
-  printf '%s\n' '{"schema":1,"buildKit":"../../../denial/plugin-build-kit","denialctl":"../../../../bin/denialctl"}' \
-    > "$root/usr/lib/denial/flutter/bin/denial-plugins.installation.json"
-  chmod 644 "$root/usr/lib/denial/flutter/bin/denial-plugins.installation.json"
-
   # 引擎按 ICU 80 头文件编译，系统 ICU 是 78；随引擎分发 ICU 80，并用
   # ld.so.conf.d 让 libflutter_engine.so / dartaotruntime 能找到它们。
   # 构建产物在 $WORK/icu80（build.sh 安装进 sysroot 后也可从 sysroot 取）。
@@ -180,8 +177,8 @@ depend = libwebp"
 }
 
 stage_denial() {
-  log "打包 denial"
-  local root=$WORK/pkg/denial
+  log "打包 $PKGNAME"
+  local root=$WORK/pkg/$PKGNAME
   rm -rf "$root"; mkdir -p "$root"
   install -Dm755 "$RUST_REL/deniald"   "$root/usr/bin/deniald"
   install -Dm755 "$RUST_REL/denialctl" "$root/usr/bin/denialctl"
@@ -201,58 +198,48 @@ stage_denial() {
   cp -a "$SHELL_OUT/flutter_assets" "$root/usr/lib/denial/flutter/data/flutter_assets"
   chmod -R u=rwX,go=rX "$root/usr/lib/denial/flutter/data/flutter_assets"
 
-  # 独立应用（denial-app runner、polkit、插件管理器）与预编译插件 bundle
-  if [ -x "$RUST_REL/denial-app" ]; then
-    install -Dm755 "$RUST_REL/denial-app" "$root/usr/bin/denial-app"
-    [ -x "$RUST_REL/denial-polkit-agent" ] && \
-      install -Dm755 "$RUST_REL/denial-polkit-agent" "$root/usr/bin/denial-polkit-agent"
-    if [ -d "$APPS_OUT/polkit" ]; then
-      cp -a "$APPS_OUT/polkit" "$root/usr/lib/denial/polkit"
-      chmod -R u=rwX,go=rX "$root/usr/lib/denial/polkit"
-    fi
-    if [ -d "$APPS_OUT/plugin-manager" ]; then
-      cp -a "$APPS_OUT/plugin-manager" "$root/usr/lib/denial/plugin-manager"
-      chmod -R u=rwX,go=rX "$root/usr/lib/denial/plugin-manager"
-      ln -s ../lib/denial/plugin-manager/denial-plugin-manager \
-        "$root/usr/bin/denial-plugin-manager"
-    fi
-    # 插件管理器后端：loong64 AOT ELF，由 dartaotruntime 运行
-    if [ -f "$APPS_OUT/plugin-manager-backend/denial-plugins.so" ]; then
-      install -Dm755 "$APPS_OUT/plugin-manager-backend/denial-plugins.so" \
-        "$root/usr/lib/denial/plugin-manager/denial-plugins.so"
-      install -Dm755 "$DENIAL_ROOT/contrib/loong64/denial-plugins" \
-        "$root/usr/bin/denial-plugins"
-      printf '%s\n' '{"schema":1,"backend":"../../../bin/denial-plugins"}' \
-        > "$root/usr/lib/denial/plugin-manager/denial-plugin-manager.installation.json"
-      chmod 644 "$root/usr/lib/denial/plugin-manager/denial-plugin-manager.installation.json"
-    fi
-  fi
+  # Settings / Welcome（GPUI）、Polkit agent 与插件管理器命令：denial-apps 中
+  # Settings 的同一个 Cargo 工作区，由 build.sh settings 一次编译。
+  local settings polkit plugins settings_src apps_src
+  settings=$APPS_REL/settings
+  polkit=$APPS_REL/polkit
+  plugins=$APPS_REL/denial-plugins
+  for b in "$settings" "$polkit" "$plugins"; do
+    [ -x "$b" ] || die "缺少 $b（先运行 build.sh settings）"
+  done
+  settings_src=$("$DENIAL_ROOT/tools/denial-settings" source)
+  apps_src=$settings_src/denial-apps
+  # shell 通过 PATH 上的 denial-settings 启动；desktop 入口供启动器按
+  # org.denialwm.Settings / org.denialwm.Welcome 匹配窗口。
+  install -Dm755 "$settings" "$root/usr/lib/denial-apps/settings"
+  ln -sfn ../lib/denial-apps/settings "$root/usr/bin/denial-settings"
+  install -Dm755 "$polkit" "$root/usr/lib/denial-apps/polkit"
+  ln -sfn ../lib/denial-apps/polkit "$root/usr/bin/denial-polkit-agent"
+  install -Dm644 "$DENIAL_ROOT/packaging/denial-polkit-agent.service" \
+    "$root/usr/lib/systemd/user/denial-polkit-agent.service"
+  for entry in org.denialwm.Settings org.denialwm.Welcome; do
+    install -Dm644 "$DENIAL_ROOT/settings/$entry.desktop" \
+      "$root/usr/share/applications/$entry.desktop"
+  done
+  install -Dm644 "$apps_src/apps/settings/org.denialwm.Settings.png" \
+    "$root/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+  install -Dm644 "$DENIAL_ROOT/settings/SOURCE_LOCK.json" \
+    "$root/usr/share/denial/settings/SOURCE_LOCK.json"
+  install -Dm644 "$apps_src/LICENSE.md" \
+    "$root/usr/share/licenses/denial/settings/LICENSE.md"
+  install -Dm644 "$apps_src/README.md" \
+    "$root/usr/share/licenses/denial/settings/README.md"
+  for license in Apache-2.0 CC-BY-SA-4.0 GPL-3.0-only; do
+    install -Dm644 "$apps_src/LICENSES/$license.txt" \
+      "$root/usr/share/licenses/denial/settings/LICENSES/$license.txt"
+  done
 
-  # 设置/Welcome 是独立的 GPUI 程序；shell 通过 PATH 上的 denial-settings 启动，
-  # desktop 入口供启动器按 org.denialwm.Settings / org.denialwm.Welcome 匹配窗口。
-  if [ -x "$SETTINGS_BIN" ]; then
-    local settings_src
-    settings_src=$("$DENIAL_ROOT/tools/denial-settings" source)
-    install -Dm755 "$SETTINGS_BIN" "$root/usr/lib/denial-apps/settings"
-    ln -sfn ../lib/denial-apps/settings "$root/usr/bin/denial-settings"
-    for entry in org.denialwm.Settings org.denialwm.Welcome; do
-      install -Dm644 "$DENIAL_ROOT/settings/$entry.desktop" \
-        "$root/usr/share/applications/$entry.desktop"
-    done
-    install -Dm644 "$settings_src/denial-apps/apps/settings/org.denialwm.Settings.png" \
-      "$root/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
-    install -Dm644 "$DENIAL_ROOT/settings/SOURCE_LOCK.json" \
-      "$root/usr/share/denial/settings/SOURCE_LOCK.json"
-    install -Dm644 "$settings_src/denial-apps/LICENSE.md" \
-      "$root/usr/share/licenses/denial/settings/LICENSE.md"
-    if [ -d "$settings_src/denial-apps/LICENSES" ]; then
-      cp -a "$settings_src/denial-apps/LICENSES" \
-        "$root/usr/share/licenses/denial/settings/third-party"
-      chmod -R u=rwX,go=rX "$root/usr/share/licenses/denial/settings"
-    fi
-  else
-    die "缺少 denial-settings: $SETTINGS_BIN（先运行 build.sh settings）"
-  fi
+  # 插件管理器命令：Rust 程序，与安装元数据同目录；设备端编译器套件在
+  # /usr/lib/denial/plugin-build-kit，由下面的 kit 部分安装。
+  install -Dm755 "$plugins" "$root/usr/bin/denial-plugins"
+  printf '%s\n' '{"schema":1,"buildKit":"../lib/denial/plugin-build-kit","denialctl":"denialctl"}' \
+    > "$root/usr/bin/denial-plugins.installation.json"
+  chmod 644 "$root/usr/bin/denial-plugins.installation.json"
 
   # 插件构建套件：设备端编译第三方插件所需的 Flutter SDK 与引擎编译器
   if [ -d "$WORK/apps/plugin-build-kit" ]; then
@@ -288,7 +275,14 @@ stage_denial() {
   mkdir -p "$root/usr/share/denial"
   echo "$PKGVER" > "$root/usr/share/denial/version"
 
-  finish_package "$root" denial "$PKGVER" \
+  # 可用 PKGNAME 覆盖包名；非 denial 时声明接管上游 denial 的文件
+  local takeover=""
+  if [ "$PKGNAME" != denial ]; then
+    takeover="conflict = denial
+replaces = denial"
+  fi
+
+  finish_package "$root" "$PKGNAME" "$PKGVER" \
     "Flutter-native Wayland compositor and desktop shell" \
     "license = GPL-3.0-or-later
 license = Apache-2.0
@@ -336,7 +330,8 @@ conflict = denial-app-settings
 replaces = denial-app-settings
 backup = etc/denial/outputs.conf
 backup = etc/denial/session.conf
-backup = etc/xdg/xdg-desktop-portal-wlr/Denial"
+backup = etc/xdg/xdg-desktop-portal-wlr/Denial
+$takeover"
 }
 
 mkdir -p "$OUT" "$WORK/pkg"

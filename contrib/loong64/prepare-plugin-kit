@@ -54,7 +54,7 @@ def copy(source, destination, *, omit_development=False):
                 result.update(DEVELOPMENT_ONLY_TREES.intersection(names))
             return result
 
-        shutil.copytree(source, destination, ignore=ignored)
+        shutil.copytree(source, destination, ignore=ignored, dirs_exist_ok=True)
     else:
         shutil.copy2(source, destination)
 
@@ -152,6 +152,7 @@ def main():
     output.mkdir(parents=True)
     runtime = output / 'runtime'
     for path in ['packages/denial_sdk', 'packages/denial_flutter_sdk',
+                 'packages/denial_plugin_discovery',
                  'plugins/denial_top_bar', 'plugins/denial_desktop', 'plugins/denial_launcher', 'plugins/denial_clock', 'plugins/denial_pets',
                  'plugins/builtins.yaml', 'protocol/generated/dart', 'LICENSE',
                  'prebuilt/flutter-engine/SOURCE_LOCK.json']:
@@ -167,7 +168,7 @@ def main():
     copy(engine / 'libflutter_engine.so',
          runtime / 'prebuilt/flutter-engine' / release / 'libflutter_engine.so')
     generation = re.search(r'FLUTTER_ENGINE_ABI: &str = "([^"]+)"',
-                           (root / 'compositor/src/lib.rs').read_text()).group(1)
+                           (root / 'compositor/core/src/lib.rs').read_text()).group(1)
     source_revision = args.source_revision or subprocess.check_output(
         ['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
     identity = {
@@ -201,6 +202,12 @@ def main():
         if not package_source.exists():
             parser.error(f'Flutter SDK package is missing: {package}')
         copy(package_source, sdk / 'bin/cache/pkg' / package)
+        if package == 'sky_engine':
+            # 引擎产物只有 lib/，pub 还需要 pubspec.yaml 等元数据
+            cached = flutter / 'bin/cache/pkg' / package
+            for name in ['pubspec.yaml', 'AUTHORS', 'LICENSE', 'README.md', 'sdk_ext']:
+                if (cached / name).exists():
+                    copy(cached / name, sdk / 'bin/cache/pkg' / package / name)
     if (flutter / 'bin/cache/artifacts/gradle_wrapper').exists():
         copy(flutter / 'bin/cache/artifacts/gradle_wrapper',
              sdk / 'bin/cache/artifacts/gradle_wrapper')
@@ -225,24 +232,32 @@ def main():
     target_config = sdk / 'packages/flutter_tools/.dart_tool/package_config.json'
     target_config.parent.mkdir(parents=True)
     target_config.write_text(json.dumps(config, indent=2) + '\n')
-    # A kernel snapshot is architecture independent and runs on the device Dart.
-    subprocess.run([
-        str(dart),
-        '--snapshot-kind=kernel',
-        f'--snapshot={sdk / "bin/cache/flutter_tools.snapshot"}',
-        f'--packages={target_config}',
-        str(sdk / 'packages/flutter_tools/bin/flutter_tools.dart'),
-    ], check=True)
-    for package in (output / 'tool-packages').iterdir():
-        prune_compiled_tool_dependency(package)
+    # 插件发现脚本要跑在工具包自带的 analyzer 上，源码不能裁剪。
+    if not (output / 'tool-packages/analyzer/pubspec.yaml').is_file():
+        parser.error("the Flutter tool's packages hold no analyzer for plugin discovery")
+    # 设备上的 Dart 只能加载自己写的快照，且套件用的是插件管理器链接进来的
+    # Dart，所以不预编译：包装脚本在首次使用时用该 Dart 编译 flutter tool。
     wrapper = sdk / 'bin/flutter'
     wrapper.write_text(f'''#!/bin/sh
 set -eu
 FLUTTER_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 export FLUTTER_ROOT
-exec "$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" \\
-  --packages="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json" \\
-  "$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot" \\
+cache="$FLUTTER_ROOT/bin/cache"
+dart="$cache/dart-sdk/bin/dart"
+packages="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json"
+snapshot="$cache/flutter_tools.snapshot"
+dart_id="$(cat "$cache/dart-sdk/version" "$cache/dart-sdk/revision" 2>/dev/null || true)"
+if [ ! -f "$snapshot" ] || [ "$(cat "$snapshot.stamp" 2>/dev/null || true)" != "$dart_id" ]; then
+  printf 'Compiling the Flutter tool for Dart %s\\n' "$(cat "$cache/dart-sdk/version")" >&2
+  trap 'rm -f -- "$snapshot.$$" "$snapshot.stamp.$$"' EXIT
+  "$dart" --snapshot-kind=kernel --snapshot="$snapshot.$$" --packages="$packages" \\
+    "$FLUTTER_ROOT/packages/flutter_tools/bin/flutter_tools.dart" >&2
+  mv -f -- "$snapshot.$$" "$snapshot"
+  printf '%s' "$dart_id" > "$snapshot.stamp.$$"
+  mv -f -- "$snapshot.stamp.$$" "$snapshot.stamp"
+  trap - EXIT
+fi
+exec "$dart" --packages="$packages" "$snapshot" \\
   --local-engine-src-path="$FLUTTER_ROOT/../engine" \\
   --local-engine={args.engine_target} --local-engine-host={args.engine_target} "$@"
 ''')
