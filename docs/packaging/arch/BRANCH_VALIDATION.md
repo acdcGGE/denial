@@ -61,21 +61,16 @@ For either trusted branch, the owner-operated x86-64 runner:
     and on `main` also Debian and RPM archives), then records and uploads each
     as a further unsigned candidate.
 
-The cross builds rerun steps 3, 4, 5 and 7 with `DENIAL_TARGET_ARCH` from a
-worktree of the same commit, in the background while the x86-64 steps run
-(`tools/build-denial-cross-candidate ARCH`), with their own build and Rust
-target folders and the same tools, against an architecture root under
-`/srv/denial-builder/sysroot`. The aarch64 root is a pacman root of
-`packaging/aarch64-sysroot.packages` and their dependencies: `tools/denial-builder`
-brings it to the live Arch Linux ARM repositories with `tools/alarm-sysroot`,
-as root on the builder, before it arms the runner, and arms nothing when that
-fails. The runner only reads it, and uses the locked aarch64 engine in
-`prebuilt/flutter-engine/linux-arm64-release`. loongarch64 links against
-`DENIAL_LOONG64_SYSROOT` and builds from its LoongArch Flutter fork pinned by
-`prebuilt/flutter-engine/loong64-SOURCE_LOCK.json`, with its own engine cache
-and external source roots. Neither architecture is tested or shipped as Alpine
-or Nix output. Each provenance records the build machine and a digest of the
-cross root it linked against.
+The cross builds rerun steps 3, 4, 5 and 7 from a worktree of the same commit
+(`tools/build-denial-cross-candidate ARCH`), in the background with their own
+build and Rust folders, against a root under `/srv/denial-builder/sysroot`.
+aarch64 uses the pacman root of `packaging/aarch64-sysroot.packages`
+(`tools/alarm-sysroot`, root-owned and read-only) and the locked engine in
+`prebuilt/flutter-engine/linux-arm64-release`. loongarch64 uses
+`DENIAL_LOONG64_SYSROOT` and its fork pinned by
+`prebuilt/flutter-engine/loong64-SOURCE_LOCK.json`, with a separate engine
+cache and external sources. Neither is tested or produces Alpine/Nix output.
+Provenance records the build machine and a digest of the cross root.
 
 Routine branch validation does not build debug/profile engines or run the
 development-engine Flutter shell/widget suite. Those remain separately
