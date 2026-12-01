@@ -5,8 +5,8 @@ Every trusted push to remote `dev` or `main` runs
 trigger the owner-operated builder.
 
 `dev` is the first complete integration gate. It builds, tests, packages, and
-independently verifies an installable development candidate, the Arch
-packages for x86-64 and aarch64, within about ten minutes. That candidate
+independently verifies an installable development candidate, the Arch packages
+for x86-64, aarch64, and loongarch64, within about ten minutes. That candidate
 uses package release `0` and is explicitly ineligible for signing or
 publication. Its Rust is built for speed (`compile_mode=fast-release`: the development
 profile of `tools/lib/denial-architecture.sh`, no LTO, incremental, eight
@@ -64,19 +64,18 @@ For either trusted branch, the owner-operated x86-64 runner:
 The cross builds rerun steps 3, 4, 5 and 7 with `DENIAL_TARGET_ARCH` from a
 worktree of the same commit, in the background while the x86-64 steps run
 (`tools/build-denial-cross-candidate ARCH`), with their own build and Rust
-target folders, using the same tools against an architecture root in
+target folders and the same tools, against an architecture root under
 `/srv/denial-builder/sysroot`. The aarch64 root is a pacman root of
 `packaging/aarch64-sysroot.packages` and their dependencies: `tools/denial-builder`
 brings it to the live Arch Linux ARM repositories with `tools/alarm-sysroot`,
 as root on the builder, before it arms the runner, and arms nothing when that
-fails. The runner only reads it. Its engine is the locked aarch64 engine
-in `prebuilt/flutter-engine/linux-arm64-release`. loongarch64 links against
+fails. The runner only reads it, and uses the locked aarch64 engine in
+`prebuilt/flutter-engine/linux-arm64-release`. loongarch64 links against
 `DENIAL_LOONG64_SYSROOT` and builds from its LoongArch Flutter fork pinned by
 `prebuilt/flutter-engine/loong64-SOURCE_LOCK.json`, with its own engine cache
-and external source roots. Nothing runs on either architecture: the tests stay
-x86-64 only, and there are no aarch64 or loongarch64 Alpine or Nix outputs.
-Each provenance records the build machine and a digest of the packages
-installed in the root it linked against.
+and external source roots. Neither architecture is tested or shipped as Alpine
+or Nix output. Each provenance records the build machine and a digest of the
+cross root it linked against.
 
 Routine branch validation does not build debug/profile engines or run the
 development-engine Flutter shell/widget suite. Those remain separately
@@ -84,13 +83,14 @@ authorized scopes. A release-only source-lock refresh records the actual
 older debug/profile input identities in the paused UI-development manifest;
 it does not claim those retained binaries came from the new release lock.
 
-A separate GitHub-hosted Arch job downloads both artifacts and independently
-checks, through `tools/verify-denial-candidate`, their source identity,
-checksums, every archive (on `main` twelve x86-64 and nine aarch64), package ownership
-metadata, engine ABI dependencies, version bounds, and required runtime and
-development payloads. The candidate also contains separately hashed neutral
-and Alpine-adapted staging trees, so the verifier compares every APK file and
-mode with the exact post-`gcompat`/`patchelf` payload.
+A separate GitHub-hosted Arch job downloads all three artifacts and
+independently checks, through `tools/verify-denial-candidate`, their source
+identity, checksums, every archive (on `main` twelve x86-64, nine aarch64, and
+nine loongarch64), package ownership metadata, engine ABI dependencies, version
+bounds, and required runtime and development payloads. The candidate also
+contains separately hashed neutral and Alpine-adapted staging trees, so the
+verifier compares every APK file and mode with the exact payload after
+`gcompat` and `patchelf`.
 
 For `main`, two additional hosted jobs, beside that verification job, execute
 the actual APK promotion script on Ubuntu 24.04, including its Bubblewrap/AppArmor setup, and execute
@@ -107,7 +107,11 @@ The artifacts are named:
 
 ```text
 denial-dev-validated-candidate-RUN_ID
+denial-dev-validated-candidate-aarch64-RUN_ID
+denial-dev-validated-candidate-loongarch64-RUN_ID
 denial-main-validated-candidate-RUN_ID
+denial-main-validated-candidate-aarch64-RUN_ID
+denial-main-validated-candidate-loongarch64-RUN_ID
 ```
 
 Their policy fields are:
@@ -147,6 +151,7 @@ the engine cache from the committed fork source lock. The runner validates or
 provisions an exact, detached Flutter/Skia projection; it never inherits an
 editable source checkout. Exact artifact hits are checksum-verified no-ops,
 while compatible build outputs and locked projections may still be reused.
+
 ## Nix packages
 
 Main's Nix packages and checks (`.#denial`, `.#denial-unstable`, the engine,

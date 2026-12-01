@@ -2,7 +2,8 @@
 
 在 x86-64 主机上为 **loongarch64** 交叉编译 denial v0.6.12，包含：
 
-- Flutter 引擎（`denialwm/flutter` 分支 `denial/3.47.5`）的 loong64 目标与 x86-64 host 工具
+- Flutter 引擎（`acdcGGE/denial-flutter` 分支 `loong64-cross-build`）的 loong64 目标
+  与 x86-64 host 工具
 - Dart shell（`libapp.so`，AOT）
 - Rust compositor（`deniald` / `denialctl` / `denial-portal`）
 - Settings / Welcome、Polkit agent 与 `denial-plugins`（denial-apps 的 GPUI 工作区）
@@ -84,7 +85,7 @@ shell 通过 PATH 上的 `denial-settings` 打开设置。上游 0.6.12 已删�
 
 - `contrib/loong64/flutter-denial-3.47.5-loongarch64.patch`：Flutter 引擎的 loong64 平台支持（GN 工具链、CPU 特性、Dart ABI、sysroot 处理等）。
 - `contrib/loong64/loong64-no-as-needed.patch`：loong64 链接使用 `--unresolved-symbols=ignore-in-object-files` 时，`--as-needed` 会把 ICU/expat 从 `DT_NEEDED` 丢弃，留下运行期未解析符号；补丁在其后恢复 `--no-as-needed`。
-- 上述 loong64 支持（含 no-as-needed）已提交在引擎分支 `loong64-cross-build` 中；两个补丁只用于从上游原始检出重建，`build.sh` 检测到检出已含 `linux-loong64` 平台时直接跳过。
+- 上述支持（含 no-as-needed）已提交到引擎分支 `loong64-cross-build`；两个补丁仅用于从上游原始检出重建，`build.sh` 检测到检出已含 `linux-loong64` 平台时跳过。
 - `contrib/loong64/denial-apps-loong64.patch`：上游 `denial-plugins` 把构建套件平台硬编码为 `linux-x64` / `linux-arm64`，loong64 构建时由 `build.sh settings` 套用，接受 `linux-loong64`。
 - `contrib/loong64/dart-dartdev-loong64.patch`：Dart SDK 的 loong64 支持在 `dartdev` 里引用了随源码的 `hooks_runner` 不存在的 `Target.linuxLoong64`，导致 `dartdev`（`dart pub`）快照编不出来；去掉该引用后设备端才有 `pub` 可用。
 - `contrib/loong64/dart-code-assets-loong64.patch`：`code_assets` 的架构映射不认识 `Abi.linuxLoong64`，`dartdev` 启动时 `Architecture.current` 空指针，补上映射。
