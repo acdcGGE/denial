@@ -187,7 +187,7 @@ plugin_manager_root="$temporary_stage/denial-plugin-manager"
 install -d -m 0755 "$engine_root" "$denial_root" "$plugin_manager_root"
 
 engine_source_root="$ROOT/prebuilt/flutter-engine/$DENIAL_FLUTTER_PLATFORM-release"
-source_lock="$ROOT/prebuilt/flutter-engine/SOURCE_LOCK.json"
+source_lock="$ROOT/prebuilt/flutter-engine/$(denial_engine_source_lock "$DENIAL_ARCH")"
 expected_engine_sha256="$(cut -d' ' -f1 < "$engine_source_root/libflutter_engine.so.sha256")"
 actual_engine_sha256="$(sha256sum "$BUNDLE/lib/libflutter_engine.so" | cut -d' ' -f1)"
 [[ "$actual_engine_sha256" == "$expected_engine_sha256" ]] \

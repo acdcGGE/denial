@@ -7,6 +7,10 @@ set -euo pipefail
 # Package order and checksums lists must not depend on the host locale.
 export LC_ALL=C
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/denial-architecture.sh
+source "$SCRIPT_DIR/lib/denial-architecture.sh"
+
 fail() {
   printf 'assemble-denial-candidate: %s\n' "$*" >&2
   exit 1
@@ -20,12 +24,9 @@ fi
 architecture="$1"
 # Dev candidates carry the Arch packages only; main's carry every format a
 # release publishes.
-case "$architecture:${VALIDATION_BRANCH:-}" in
-  *:dev) package_formats=(arch) ;;
-  x86_64:main) package_formats=(arch deb rpm apk) ;;
-  aarch64:main) package_formats=(arch deb rpm) ;;
-  *) fail "unsupported candidate: $architecture on ${VALIDATION_BRANCH:-no branch}" ;;
-esac
+package_formats_string="$(denial_package_formats "$architecture" "${VALIDATION_BRANCH:-}")" \
+  || fail "unsupported candidate: $architecture on ${VALIDATION_BRANCH:-no branch}"
+IFS=, read -r -a package_formats <<<"$package_formats_string"
 
 for variable in \
   CANDIDATE_ROOT CANDIDATE_ARCHIVE EVIDENCE_ROOT CANDIDATE_CLASS \
@@ -34,20 +35,48 @@ for variable in \
   DENIAL_PC_PACKAGE_INPUT_ROOT DENIAL_PC_DEPENDENCY_ROOT RUNNER_TEMP; do
   [[ -n "${!variable:-}" ]] || fail "$variable is not set"
 done
-if [[ "$architecture" == aarch64 ]]; then
-  [[ -f "${DENIAL_ARM64_SYSROOT:-}/usr/lib/libc.so.6" \
-    && -d "${DENIAL_ARM64_SYSROOT:-}/var/lib/pacman/local" ]] \
-    || fail 'DENIAL_ARM64_SYSROOT must name the Arch Linux ARM root the build linked against, kept by tools/alarm-sysroot'
+if [[ "$architecture" != x86_64 ]]; then
+  sysroot="$(denial_cross_sysroot "$architecture")"
+  case "$architecture" in
+    aarch64)
+      [[ -f "${sysroot:-}/usr/lib/libc.so.6" \
+        && -d "${sysroot:-}/var/lib/pacman/local" ]] \
+        || fail 'DENIAL_ARM64_SYSROOT must name the Arch Linux ARM root the build linked against, kept by tools/alarm-sysroot'
+      ;;
+    loongarch64)
+      [[ -f "${sysroot:-}/usr/lib/libc.so.6" && -d "${sysroot:-}/usr/lib/pkgconfig" ]] \
+        || fail 'DENIAL_LOONG64_SYSROOT must name the loongarch64 root the build linked against'
+      ;;
+  esac
 fi
 
-# One digest over the packages of the root the aarch64 build linked against:
-# tools/alarm-sysroot keeps it with pacman, whose database names each
-# package's version and build. Some of its files only root reads.
+# One digest over the packages of the cross root the build linked against:
+# tools/alarm-sysroot keeps a pacman database for aarch64; the loongarch64
+# root may not, so it digests the pkg-config inputs and libc instead.
 sysroot_sha256() {
-  (
-    cd "$DENIAL_ARM64_SYSROOT/var/lib/pacman/local"
-    find . -name desc -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
-  ) | sha256sum | awk '{ print $1 }'
+  local architecture="$1"
+  local sysroot
+  sysroot="$(denial_cross_sysroot "$architecture")"
+  case "$architecture" in
+    aarch64)
+      (
+        cd "$sysroot/var/lib/pacman/local"
+        find . -name desc -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
+      ) | sha256sum | awk '{ print $1 }'
+      ;;
+    loongarch64)
+      (
+        cd "$sysroot" || exit 1
+        {
+          find usr/lib/pkgconfig usr/share/pkgconfig \
+            -name '*.pc' -print0 2>/dev/null \
+            | LC_ALL=C sort -z \
+            | xargs -0 -r sha256sum --
+          sha256sum usr/lib/libc.so.6
+        } | sha256sum | awk '{ print $1 }'
+      )
+      ;;
+  esac
 }
 
 package_root="$DENIAL_PC_PACKAGE_ROOT"
@@ -155,9 +184,9 @@ done
   if [[ -n "${apk_packages+set}" ]]; then
     printf 'alpine_payload_schema=1\n'
   fi
-  if [[ "$architecture" == aarch64 ]]; then
+  if [[ "$architecture" != x86_64 ]]; then
     printf 'cross_compiled_from=%s\n' "$(uname -m)"
-    printf 'sysroot_sha256=%s\n' "$(sysroot_sha256)"
+    printf 'sysroot_sha256=%s\n' "$(sysroot_sha256 "$architecture")"
   fi
   printf 'compile_mode=%s\n' "$CANDIDATE_COMPILE_MODE"
   printf 'build_identity=%s\n' "$DENIAL_BUILD_IDENTITY"

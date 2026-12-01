@@ -46,6 +46,7 @@ PACKAGE_ARCH="$(denial_elf_arch "$STAGE_ROOT/denial/usr/bin/deniald")"
 case "$PACKAGE_ARCH" in
   x86_64) DEB_ARCH=amd64 ;;
   aarch64) DEB_ARCH=arm64 ;;
+  loongarch64) DEB_ARCH=loong64 ;;
 esac
 readonly PACKAGE_ARCH DEB_ARCH
 readonly PACKAGE_VERSION PACKAGE_RELEASE BUILD_IDENTITY SOURCE_DATE_EPOCH

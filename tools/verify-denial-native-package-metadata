@@ -29,6 +29,7 @@ expected_version="${package_version}-${package_release}"
 case "$architecture" in
   x86_64) deb_architecture=amd64 ;;
   aarch64) deb_architecture=arm64 ;;
+  loongarch64) deb_architecture=loong64 ;;
   *) fail "unsupported package architecture: $architecture" ;;
 esac
 

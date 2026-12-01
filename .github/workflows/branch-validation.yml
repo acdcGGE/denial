@@ -223,13 +223,14 @@ jobs:
             --github-env "$GITHUB_ENV" \
             2>&1 | tee "$EVIDENCE_ROOT/flutter-engine.txt"
 
-      # The source checks and the aarch64 packages run from worktrees of the
-      # same commit while the x86_64 steps below build its packages. The
-      # aarch64 ones are cross-built with the same tools against the Arch
-      # Linux ARM root the builder holds. Nothing is tested on aarch64: this
-      # host cannot run it. Steps leave background processes running until
-      # the job ends; each writes its status when it ends, failed or not.
-      - name: Start the source checks and the aarch64 candidate build
+      # The source checks and the cross-architecture packages run from
+      # worktrees of the same commit while the x86_64 steps below build its
+      # packages. aarch64 links against the Arch Linux ARM root; loongarch64
+      # links against its own sysroot and builds from its LoongArch Flutter
+      # fork. Nothing is tested on either: this host cannot run them. Steps
+      # leave background processes running until the job ends; each writes its
+      # status when it ends, failed or not.
+      - name: Start the source checks and the cross-architecture candidate builds
         shell: bash
         run: |
           set -euo pipefail
@@ -249,17 +250,23 @@ jobs:
             ' bash "$source_root" "$tool" "$BACKGROUND_ROOT" "$name" </dev/null &
           }
           aarch64_evidence="$RUNNER_TEMP/denial-${VALIDATION_BRANCH}-aarch64-evidence"
-          install -d -m 0755 "$aarch64_evidence"
-          # rustup changes the shared toolchain: before anything builds.
+          loong64_evidence="$RUNNER_TEMP/denial-${VALIDATION_BRANCH}-loongarch64-evidence"
+          install -d -m 0755 "$aarch64_evidence" "$loong64_evidence"
+          # rustup changes the shared toolchain: before anything builds, and
+          # once per target.
           DENIAL_TARGET_ARCH=aarch64 \
             DENIAL_ARM64_SYSROOT=/srv/denial-builder/sysroot/aarch64 \
             tools/denial-pc bootstrap \
             2>&1 | tee "$aarch64_evidence/bootstrap.txt"
+          DENIAL_TARGET_ARCH=loongarch64 \
+            DENIAL_LOONG64_SYSROOT=/srv/denial-builder/sysroot/loongarch64 \
+            tools/denial-pc bootstrap \
+            2>&1 | tee "$loong64_evidence/bootstrap.txt"
           start checks test-denial-candidate-source \
             DENIAL_PC_RUST_TARGET="/srv/denial-builder/cache/rust-target${RUST_TARGET_SUFFIX}-tests" \
             DENIAL_PC_BUILD_ROOT="$RUNNER_TEMP/denial-${VALIDATION_BRANCH}-checks-build"
           aarch64="$RUNNER_TEMP/denial-${VALIDATION_BRANCH}-aarch64"
-          start aarch64 build-denial-aarch64-candidate \
+          start aarch64 build-denial-cross-candidate \
             DENIAL_TARGET_ARCH=aarch64 \
             DENIAL_ARM64_SYSROOT=/srv/denial-builder/sysroot/aarch64 \
             DENIAL_PC_RUST_TARGET="/srv/denial-builder/cache/rust-target${RUST_TARGET_SUFFIX}-aarch64" \
@@ -270,6 +277,25 @@ jobs:
             DENIAL_PC_PACKAGE_ROOT="$aarch64-packages" \
             DENIAL_PC_MAKEPKG_ROOT="$aarch64-makepkg" \
             DENIAL_PC_PACKAGE_INPUT_ROOT="$aarch64-package-input" \
+            DENIAL_PACKAGE_PACKAGER='Doctor Logix <doctor.logix@gmail.com>' \
+            DENIAL_PACKAGE_SKIP_STAGE=1 \
+            DENIAL_REBUILD_ENGINE_PACKAGE=1
+          loong64="$RUNNER_TEMP/denial-${VALIDATION_BRANCH}-loongarch64"
+          start loongarch64 build-denial-cross-candidate \
+            DENIAL_TARGET_ARCH=loongarch64 \
+            DENIAL_LOONG64_SYSROOT=/srv/denial-builder/sysroot/loongarch64 \
+            DENIAL_FLUTTER=/srv/denial-builder/cache/flutter-loong64/bin/flutter \
+            DENIAL_FLUTTER_SOURCE_ROOT=/srv/denial-builder/cache/flutter-loong64 \
+            DENIAL_SKIA_SOURCE_ROOT=/srv/denial-builder/cache/skia-loong64 \
+            DENIAL_FLUTTER_ENGINE_CACHE_ROOT=/srv/denial-builder/cache/flutter-engine-loong64 \
+            DENIAL_PC_RUST_TARGET="/srv/denial-builder/cache/rust-target${RUST_TARGET_SUFFIX}-loongarch64" \
+            DENIAL_PC_BUILD_ROOT="$loong64-build" \
+            EVIDENCE_ROOT="$loong64_evidence" \
+            CANDIDATE_ROOT="$loong64-candidate" \
+            CANDIDATE_ARCHIVE="$loong64-candidate.tar" \
+            DENIAL_PC_PACKAGE_ROOT="$loong64-packages" \
+            DENIAL_PC_MAKEPKG_ROOT="$loong64-makepkg" \
+            DENIAL_PC_PACKAGE_INPUT_ROOT="$loong64-package-input" \
             DENIAL_PACKAGE_PACKAGER='Doctor Logix <doctor.logix@gmail.com>' \
             DENIAL_PACKAGE_SKIP_STAGE=1 \
             DENIAL_REBUILD_ENGINE_PACKAGE=1
@@ -329,6 +355,19 @@ jobs:
           retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
           compression-level: 0
 
+      - name: Wait for the loongarch64 candidate build
+        shell: bash
+        run: tools/wait-denial-background loongarch64
+
+      - name: Upload loongarch64 branch validation candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: denial-${{ github.ref_name }}-validated-candidate-loongarch64-${{ github.run_id }}
+          path: ${{ runner.temp }}/denial-${{ github.ref_name }}-loongarch64-candidate.tar
+          if-no-files-found: error
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
+          compression-level: 0
+
       - name: Collect failed build diagnostics
         if: ${{ failure() }}
         shell: bash
@@ -338,11 +377,15 @@ jobs:
           install -d -m 0755 "$failure_root"
           x86_64_evidence="$RUNNER_TEMP/denial-${VALIDATION_BRANCH:-}-evidence"
           aarch64_evidence="$RUNNER_TEMP/denial-${VALIDATION_BRANCH:-}-aarch64-evidence"
+          loong64_evidence="$RUNNER_TEMP/denial-${VALIDATION_BRANCH:-}-loongarch64-evidence"
           if [[ -d "$x86_64_evidence" ]]; then
             cp -a -- "$x86_64_evidence" "$failure_root/evidence"
           fi
           if [[ -d "$aarch64_evidence" ]]; then
             cp -a -- "$aarch64_evidence" "$failure_root/aarch64-evidence"
+          fi
+          if [[ -d "$loong64_evidence" ]]; then
+            cp -a -- "$loong64_evidence" "$failure_root/loongarch64-evidence"
           fi
           if [[ -d "${BACKGROUND_ROOT:-}" ]]; then
             cp -a -- "$BACKGROUND_ROOT" "$failure_root/background"
@@ -387,14 +430,14 @@ jobs:
             git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD
           )" = "$GITHUB_SHA"
 
-      # One step, so the action fetches both candidates at the same time.
-      - name: Download both candidate artifacts
+      # One step, so the action fetches every candidate at the same time.
+      - name: Download candidate artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: denial-${{ github.ref_name }}-validated-candidate-*${{ github.run_id }}
           path: ${{ runner.temp }}/denial-${{ github.ref_name }}-candidate-transfer
 
-      - name: Extract both candidate artifacts
+      - name: Extract candidate artifacts
         shell: bash
         env:
           RUN_ID: ${{ github.run_id }}
@@ -418,6 +461,10 @@ jobs:
             "denial-${GITHUB_REF_NAME}-validated-candidate-aarch64-${RUN_ID}" \
             "denial-${GITHUB_REF_NAME}-aarch64-candidate.tar" \
             "denial-${GITHUB_REF_NAME}-aarch64-candidate"
+          extract \
+            "denial-${GITHUB_REF_NAME}-validated-candidate-loongarch64-${RUN_ID}" \
+            "denial-${GITHUB_REF_NAME}-loongarch64-candidate.tar" \
+            "denial-${GITHUB_REF_NAME}-loongarch64-candidate"
 
       - name: Verify provenance and package contents
         shell: bash
@@ -430,6 +477,12 @@ jobs:
         run: >-
           tools/verify-denial-candidate aarch64
           "$RUNNER_TEMP/denial-${GITHUB_REF_NAME}-aarch64-candidate"
+
+      - name: Verify loongarch64 provenance and package contents
+        shell: bash
+        run: >-
+          tools/verify-denial-candidate loongarch64
+          "$RUNNER_TEMP/denial-${GITHUB_REF_NAME}-loongarch64-candidate"
 
       - name: Rehearse signed APT and DNF repository generation
         if: github.ref == 'refs/heads/main'

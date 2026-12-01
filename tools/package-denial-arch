@@ -60,6 +60,7 @@ export CARCH
 case "$CARCH" in
   x86_64) engine_platform=linux-x64 ;;
   aarch64) engine_platform=linux-arm64 ;;
+  loongarch64) engine_platform=linux-loong64 ;;
 esac
 
 # Every source lives in this checkout. makepkg keeps a file:// source it

@@ -72,7 +72,8 @@ for package_root in "${package_roots[@]}"; do
   ((${#packages[@]} == 3)) \
     || fail "expected three RPM packages in $package_root, found ${#packages[@]}"
   architecture="$(rpm --dbpath "$rpm_query_db" -qp --qf '%{ARCH}' "${packages[0]}")"
-  [[ "$architecture" == x86_64 || "$architecture" == aarch64 ]] \
+  [[ "$architecture" == x86_64 || "$architecture" == aarch64 \
+    || "$architecture" == loongarch64 ]] \
     || fail "$(basename -- "${packages[0]}") targets $architecture"
   [[ " ${architectures[*]} " != *" $architecture "* ]] \
     || fail "two package roots hold $architecture packages"

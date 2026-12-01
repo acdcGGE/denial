@@ -16,7 +16,8 @@ Usage:
   tools/denial-repository OUTPUT_ROOT FINGERPRINT UNSIGNED_ROOT...
 
 Each UNSIGNED_ROOT holds one architecture's promoted package set in packages/
-and its evidence in evidence/: x86_64 is required, aarch64 is optional. The
+and its evidence in evidence/: x86_64 is required, aarch64 and loongarch64 are
+optional.
 command signs every set, creates complete static Pacman, APT, and DNF
 repositories with one tree per architecture, and publishes signed direct
 downloads, including the x86_64 Alpine APKs, below OUTPUT_ROOT.
@@ -94,7 +95,7 @@ for unsigned_root in "$@"; do
   architecture="$(sed -n 's/^package_architecture=//p' "$provenance")"
   case "$architecture" in
     x86_64) package_formats=arch,deb,rpm,apk ;;
-    aarch64) package_formats=arch,deb,rpm ;;
+    aarch64 | loongarch64) package_formats=arch,deb,rpm ;;
     *) fail "unsigned promotion has no supported architecture: $unsigned_root" ;;
   esac
   [[ -z "${unsigned_roots[$architecture]+set}" ]] \
@@ -195,6 +196,7 @@ check_package_set() {
   case "$architecture" in
     x86_64) deb_architecture=amd64 ;;
     aarch64) deb_architecture=arm64 ;;
+    loongarch64) deb_architecture=loong64 ;;
   esac
 
   mapfile -d '' package_inputs < <(
@@ -636,7 +638,18 @@ for architecture in "${architectures[@]}"; do
   done
 done
 
-if [[ -n "${unsigned_roots[aarch64]+set}" ]]; then
+if [[ -n "${unsigned_roots[aarch64]+set}" \
+  && -n "${unsigned_roots[loongarch64]+set}" ]]; then
+  architecture_label='x86-64, AArch64 and LoongArch64'
+  cross_build_note='
+  The AArch64 and LoongArch64 binaries are cross-compiled from the same commit on that runner.'
+  unclaimed='an SBOM'
+elif [[ -n "${unsigned_roots[loongarch64]+set}" ]]; then
+  architecture_label='x86-64 and LoongArch64'
+  cross_build_note='
+  The LoongArch64 binaries are cross-compiled from the same commit on that runner.'
+  unclaimed='an SBOM'
+elif [[ -n "${unsigned_roots[aarch64]+set}" ]]; then
   architecture_label='x86-64 and AArch64'
   cross_build_note='
   The AArch64 binaries are cross-compiled from the same commit on that runner.'
@@ -644,7 +657,7 @@ if [[ -n "${unsigned_roots[aarch64]+set}" ]]; then
 else
   architecture_label='x86-64'
   cross_build_note=''
-  unclaimed='an SBOM, or AArch64 binary packages'
+  unclaimed='an SBOM, or AArch64 and LoongArch64 binary packages'
 fi
 
 cat >"${OUTPUT_ROOT}/RELEASE-METADATA.txt" <<EOF

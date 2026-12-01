@@ -55,8 +55,9 @@ Environment:
   DENIAL_SETTINGS_TARGET
                      Cargo target directory (default: beside the compositor's)
   DENIAL_BUILD_JOBS  Cargo build parallelism
-  DENIAL_TARGET_ARCH, DENIAL_ARM64_SYSROOT
-                     As tools/denial-pc: a cross build for aarch64
+  DENIAL_TARGET_ARCH, DENIAL_ARM64_SYSROOT, DENIAL_LOONG64_SYSROOT
+                     As tools/denial-pc: a cross build for aarch64 or
+                     loongarch64
 EOF
 }
 

@@ -1,0 +1,91 @@
+name: Build Denial for loongarch64
+run-name: Build loongarch64 at ${{ github.sha }}
+
+# loongarch64 is cross-built on the x86-64 builder, like aarch64, and is not
+# part of the x86_64/aarch64 branch validation or release promotion: it has no
+# hardware-qualified engine manifest yet. Pushes to loong64-* branches and
+# manual dispatches keep the cross build healthy.
+
+on:
+  push:
+    branches:
+      - 'loong64-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The builder holds one loongarch64 cache and one engine checkout. Serialise
+# every loongarch64 build so two branches cannot rewrite the same tree.
+concurrency:
+  group: denial-loong64-builder
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Cross-build the loongarch64 payload
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - denial-builder
+    timeout-minutes: 360
+
+    env:
+      WORK: /srv/denial-builder/cache/loong64
+      SYSROOT: /srv/denial-builder/sysroot/loongarch64
+      # Optional: contrib/loong64/build.sh downloads and unpacks the sysroot
+      # when SYSROOT is absent. Provisioning the root beside the aarch64 one
+      # is preferred.
+      SYSROOT_URL: ${{ vars.DENIAL_LOONG64_SYSROOT_URL }}
+      FLUTTER: /srv/denial-builder/cache/flutter-loong64
+      JOBS: '16'
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify architecture mappings
+        shell: bash
+        run: tools/test-denial-architecture
+
+      - name: Cross-build the payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./contrib/loong64/build.sh all 2>&1 \
+            | tee "$RUNNER_TEMP/loong64-build.txt"
+
+      - name: Build pacman packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(git describe --tags --abbrev=0 --match 'v[0-9]*' \
+            | sed -e 's/^v//' -e 's/-loong64$//')"
+          ./contrib/loong64/package-pkg.sh "$version" 2>&1 \
+            | tee "$RUNNER_TEMP/loong64-packages.txt"
+
+      - name: Collect the payload, packages and logs
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m 0755 "$RUNNER_TEMP/loong64-artifacts"
+          install -m 0644 "$WORK/denial-linux-loong64.tar.gz" \
+            "$RUNNER_TEMP/loong64-artifacts/"
+          install -m 0644 "$WORK"/pkgs/*.pkg.tar.zst \
+            "$RUNNER_TEMP/loong64-artifacts/"
+          install -m 0644 \
+            "$RUNNER_TEMP/loong64-build.txt" \
+            "$RUNNER_TEMP/loong64-packages.txt" \
+            "$RUNNER_TEMP/loong64-artifacts/"
+
+      - name: Upload the loongarch64 payload and packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: denial-loong64-${{ github.sha }}
+          path: ${{ runner.temp }}/loong64-artifacts
+          if-no-files-found: error
+          retention-days: 14

@@ -17,7 +17,7 @@ readonly SIGNED_ROOT
   printf 'verify-denial-published-rpm-repository: the x86_64 repository is missing\n' >&2
   exit 1
 }
-for architecture in x86_64 aarch64; do
+for architecture in x86_64 aarch64 loongarch64; do
   [[ -d "$SIGNED_ROOT/rpm/fedora/44/$architecture" ]] || continue
   "$SCRIPT_DIR/verify-denial-rpm-repository" \
     "$SIGNED_ROOT/rpm/fedora/44/$architecture" \

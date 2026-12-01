@@ -85,7 +85,7 @@ done
 
 architecture="$(sed -n 's/^package_architecture=//p' "$CANDIDATE_PROVENANCE")"
 case "$architecture" in
-  x86_64 | aarch64) ;;
+  x86_64 | aarch64 | loongarch64) ;;
   *) fail "candidate names no supported package architecture: ${architecture:-unset}" ;;
 esac
 readonly architecture

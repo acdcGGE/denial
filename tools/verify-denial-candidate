@@ -6,6 +6,10 @@ set -euo pipefail
 # Package order and checksums lists must not depend on the host locale.
 export LC_ALL=C
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/denial-architecture.sh
+source "$SCRIPT_DIR/lib/denial-architecture.sh"
+
 fail() {
   printf 'verify-denial-candidate: %s\n' "$*" >&2
   exit 1
@@ -27,6 +31,11 @@ case "$architecture" in
   aarch64)
     deb_architecture=arm64
     engine_platform=linux-arm64
+    expected_formats=arch,deb,rpm
+    ;;
+  loongarch64)
+    deb_architecture=loong64
+    engine_platform=linux-loong64
     expected_formats=arch,deb,rpm
     ;;
   *) fail "unsupported candidate architecture: $architecture" ;;
@@ -71,7 +80,7 @@ grep -Fxq "source_commit=$GITHUB_SHA" "$provenance"
 grep -Fxq "source_ref=$GITHUB_REF" "$provenance"
 if [[ "$architecture" == x86_64 && "$expected_formats" == *apk* ]]; then
   grep -Fxq 'alpine_payload_schema=1' "$provenance"
-elif [[ "$architecture" == aarch64 ]]; then
+elif [[ "$architecture" != x86_64 ]]; then
   grep -Fxq 'cross_compiled_from=x86_64' "$provenance"
   grep -Eq '^sysroot_sha256=[0-9a-f]{64}$' "$provenance"
   test ! -e "$CANDIDATE_ROOT/alpine-payload"
@@ -121,7 +130,7 @@ plugin_manager_arch_package=''
 denial_version=''
 engine_version=''
 expected_source_lock_sha="$(
-  sha256sum prebuilt/flutter-engine/SOURCE_LOCK.json \
+  sha256sum "prebuilt/flutter-engine/$(denial_engine_source_lock "$architecture")" \
     | awk '{ print $1 }'
 )"
 for package in "${packages[@]}"; do

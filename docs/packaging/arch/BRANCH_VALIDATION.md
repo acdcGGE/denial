@@ -57,23 +57,26 @@ For either trusted branch, the owner-operated x86-64 runner:
 8. records package metadata, host inputs, checksums, toolchain versions, and
    build logs;
 9. uploads the unsigned candidate artifact; and
-10. cross-builds the same three packages for aarch64 (Arch, and on `main`
-    also Debian and RPM archives), then records and uploads them as a second
-    unsigned candidate.
+10. cross-builds the same three packages for aarch64 and loongarch64 (Arch,
+    and on `main` also Debian and RPM archives), then records and uploads each
+    as a further unsigned candidate.
 
-The aarch64 build reruns steps 3, 4, 5 and 7 with `DENIAL_TARGET_ARCH=aarch64`
-from a worktree of the same commit, in the background while the x86-64 steps
-run (`tools/build-denial-aarch64-candidate`), with its own build and Rust
-target folders, using the same tools against the Arch Linux ARM root in
-`/srv/denial-builder/sysroot/aarch64`. That root is a pacman root of
+The cross builds rerun steps 3, 4, 5 and 7 with `DENIAL_TARGET_ARCH` from a
+worktree of the same commit, in the background while the x86-64 steps run
+(`tools/build-denial-cross-candidate ARCH`), with their own build and Rust
+target folders, using the same tools against an architecture root in
+`/srv/denial-builder/sysroot`. The aarch64 root is a pacman root of
 `packaging/aarch64-sysroot.packages` and their dependencies: `tools/denial-builder`
 brings it to the live Arch Linux ARM repositories with `tools/alarm-sysroot`,
 as root on the builder, before it arms the runner, and arms nothing when that
 fails. The runner only reads it. Its engine is the locked aarch64 engine
-in `prebuilt/flutter-engine/linux-arm64-release`. Nothing runs on aarch64:
-the tests stay x86-64 only, and there is no aarch64 Alpine or Nix output. Its
-provenance records the build machine and a digest of the packages installed
-in the root it linked against.
+in `prebuilt/flutter-engine/linux-arm64-release`. loongarch64 links against
+`DENIAL_LOONG64_SYSROOT` and builds from its LoongArch Flutter fork pinned by
+`prebuilt/flutter-engine/loong64-SOURCE_LOCK.json`, with its own engine cache
+and external source roots. Nothing runs on either architecture: the tests stay
+x86-64 only, and there are no aarch64 or loongarch64 Alpine or Nix outputs.
+Each provenance records the build machine and a digest of the packages
+installed in the root it linked against.
 
 Routine branch validation does not build debug/profile engines or run the
 development-engine Flutter shell/widget suite. Those remain separately

@@ -9,7 +9,7 @@ Release:        %{denial_release}
 Summary:        Flutter-native Wayland compositor and desktop shell
 License:        GPL-3.0-or-later AND Apache-2.0 AND CC-BY-SA-4.0 AND GPL-3.0-only AND OFL-1.1
 URL:            https://github.com/denialwm/denial
-ExclusiveArch:  x86_64 aarch64
+ExclusiveArch:  x86_64 aarch64 loongarch64
 
 Requires:       bash
 Requires:       coreutils

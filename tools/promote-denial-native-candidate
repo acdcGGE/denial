@@ -102,6 +102,11 @@ case "$architecture" in
     deb_architecture=arm64
     expected_formats=arch,deb,rpm
     ;;
+  loongarch64)
+    engine_platform=linux-loong64
+    deb_architecture=loong64
+    expected_formats=arch,deb,rpm
+    ;;
   *) fail "candidate names no supported package architecture: ${architecture:-unset}" ;;
 esac
 readonly architecture engine_platform deb_architecture expected_formats

@@ -38,7 +38,8 @@ readonly \
 # A Fedora repository directory is named by its architecture.
 ARCHITECTURE="$(basename -- "$REPOSITORY_ROOT")"
 readonly ARCHITECTURE
-[[ "$ARCHITECTURE" == x86_64 || "$ARCHITECTURE" == aarch64 ]] \
+[[ "$ARCHITECTURE" == x86_64 || "$ARCHITECTURE" == aarch64 \
+  || "$ARCHITECTURE" == loongarch64 ]] \
   || fail "repository directory names no supported architecture: $REPOSITORY_ROOT"
 
 work_root="$(mktemp -d "${TMPDIR:-/tmp}/denial-rpm-verify.XXXXXX")"

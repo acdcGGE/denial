@@ -3,7 +3,7 @@
 # Canonical architecture mapping shared by Denial's build tools. The build
 # machine's architecture comes from uname(1). The target is the build machine
 # unless DENIAL_TARGET_ARCH names another one: then the build is a cross build.
-# The only cross build is x86_64 to aarch64.
+# The cross builds are x86_64 to aarch64 and x86_64 to loongarch64.
 
 denial_arch_normalize() {
   case "${1:-}" in
@@ -13,8 +13,11 @@ denial_arch_normalize() {
     aarch64 | arm64)
       printf '%s\n' aarch64
       ;;
+    loongarch64 | loong64)
+      printf '%s\n' loongarch64
+      ;;
     *)
-      printf 'unsupported build architecture: %s (expected x86_64 or aarch64)\n' \
+      printf 'unsupported build architecture: %s (expected x86_64, aarch64 or loongarch64)\n' \
         "${1:-<empty>}" >&2
       return 1
       ;;
@@ -25,6 +28,72 @@ denial_flutter_arch() {
   case "$1" in
     x86_64) printf '%s\n' x64 ;;
     aarch64) printf '%s\n' arm64 ;;
+    loongarch64) printf '%s\n' loong64 ;;
+  esac
+}
+
+# Debian names the architecture loong64; RPM and Pacman use loongarch64.
+denial_deb_arch() {
+  case "${1:-}" in
+    x86_64) printf '%s\n' amd64 ;;
+    aarch64) printf '%s\n' arm64 ;;
+    loongarch64) printf '%s\n' loong64 ;;
+    *)
+      printf 'unsupported Debian architecture: %s\n' "${1:-<empty>}" >&2
+      return 1
+      ;;
+  esac
+}
+
+denial_rpm_arch() {
+  case "${1:-}" in
+    x86_64) printf '%s\n' x86_64 ;;
+    aarch64) printf '%s\n' aarch64 ;;
+    loongarch64) printf '%s\n' loongarch64 ;;
+    *)
+      printf 'unsupported RPM architecture: %s\n' "${1:-<empty>}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# loongarch64's engine comes from its own fork, pinned by its own source lock.
+denial_engine_source_lock() {
+  case "${1:-}" in
+    x86_64 | aarch64) printf '%s\n' SOURCE_LOCK.json ;;
+    loongarch64) printf '%s\n' loong64-SOURCE_LOCK.json ;;
+    *)
+      printf 'unsupported engine architecture: %s\n' "${1:-<empty>}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# The root a cross build links against, from the architecture's variable.
+denial_cross_sysroot() {
+  case "${1:-}" in
+    aarch64) printf '%s\n' "${DENIAL_ARM64_SYSROOT:-}" ;;
+    loongarch64) printf '%s\n' "${DENIAL_LOONG64_SYSROOT:-}" ;;
+  esac
+}
+
+# The package formats one branch-validation candidate carries.
+denial_package_formats() {
+  case "${2:-}:${1:-}" in
+    dev:*)
+      printf '%s\n' arch
+      ;;
+    main:x86_64)
+      printf '%s\n' arch,deb,rpm,apk
+      ;;
+    main:aarch64 | main:loongarch64)
+      printf '%s\n' arch,deb,rpm
+      ;;
+    *)
+      printf 'unsupported candidate: %s on %s\n' \
+        "${1:-<empty>}" "${2:-<empty>}" >&2
+      return 1
+      ;;
   esac
 }
 
@@ -44,13 +113,20 @@ denial_arch_configure() {
   DENIAL_CROSS=0
   DENIAL_RUST_TARGET=''
   if [[ "$DENIAL_ARCH" != "$DENIAL_HOST_ARCH" ]]; then
-    [[ "$DENIAL_HOST_ARCH" == x86_64 && "$DENIAL_ARCH" == aarch64 ]] || {
-      printf 'unsupported cross build: %s to %s (only x86_64 to aarch64)\n' \
-        "$DENIAL_HOST_ARCH" "$DENIAL_ARCH" >&2
-      return 1
-    }
+    case "$DENIAL_HOST_ARCH:$DENIAL_ARCH" in
+      x86_64:aarch64)
+        DENIAL_RUST_TARGET=aarch64-unknown-linux-gnu
+        ;;
+      x86_64:loongarch64)
+        DENIAL_RUST_TARGET=loongarch64-unknown-linux-gnu
+        ;;
+      *)
+        printf 'unsupported cross build: %s to %s (only x86_64 to aarch64 or loongarch64)\n' \
+          "$DENIAL_HOST_ARCH" "$DENIAL_ARCH" >&2
+        return 1
+        ;;
+    esac
     DENIAL_CROSS=1
-    DENIAL_RUST_TARGET=aarch64-unknown-linux-gnu
   fi
 
   DENIAL_FLUTTER_ARCH="$(denial_flutter_arch "$DENIAL_ARCH")"
@@ -129,9 +205,22 @@ denial_rust_profile_configure() {
 }
 
 # Points Cargo, cc and pkg-config at the cross compiler and the target root
-# in DENIAL_ARM64_SYSROOT. A native build changes nothing.
+# in DENIAL_ARM64_SYSROOT (aarch64) or DENIAL_LOONG64_SYSROOT (loongarch64).
+# A native build changes nothing.
 denial_cross_configure_rust() {
   ((DENIAL_CROSS)) || return 0
+
+  case "$DENIAL_ARCH" in
+    aarch64) denial_cross_configure_rust_aarch64 ;;
+    loongarch64) denial_cross_configure_rust_loongarch64 ;;
+    *)
+      printf 'unsupported cross target: %s\n' "$DENIAL_ARCH" >&2
+      return 1
+      ;;
+  esac
+}
+
+denial_cross_configure_rust_aarch64() {
   local sysroot="${DENIAL_ARM64_SYSROOT:-}"
 
   [[ -n "$sysroot" && -d "$sysroot/usr/lib/pkgconfig" ]] || {
@@ -159,6 +248,38 @@ denial_cross_configure_rust() {
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=--sysroot=$sysroot -C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
 }
 
+# loongarch64 has no GNU cross compiler in the distributions Denial builds
+# on: clang and lld target it directly, with the root's libraries first.
+denial_cross_configure_rust_loongarch64() {
+  local sysroot="${DENIAL_LOONG64_SYSROOT:-}"
+  local tool
+
+  [[ -n "$sysroot" && -d "$sysroot/usr/lib/pkgconfig" ]] || {
+    printf 'DENIAL_LOONG64_SYSROOT must name a loongarch64 root: %s\n' \
+      "${sysroot:-<unset>}" >&2
+    return 1
+  }
+  for tool in clang clang++ llvm-ar; do
+    command -v "$tool" >/dev/null 2>&1 || {
+      printf 'missing cross compiler: %s\n' "$tool" >&2
+      return 1
+    }
+  done
+  export PKG_CONFIG_ALLOW_CROSS=1
+  export PKG_CONFIG_SYSROOT_DIR="$sysroot"
+  export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/lib/loongarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
+  export CC_loongarch64_unknown_linux_gnu="clang --target=loongarch64-linux-gnu --sysroot=$sysroot"
+  export CXX_loongarch64_unknown_linux_gnu="clang++ --target=loongarch64-linux-gnu --sysroot=$sysroot"
+  export AR_loongarch64_unknown_linux_gnu=llvm-ar
+  export CFLAGS_loongarch64_unknown_linux_gnu="--target=loongarch64-linux-gnu --sysroot=$sysroot"
+  export CXXFLAGS_loongarch64_unknown_linux_gnu="--target=loongarch64-linux-gnu --sysroot=$sysroot"
+  export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=clang++
+  # __tls_get_addr comes only from the target's dynamic loader, so unresolved
+  # symbols in object files must not stop the link. The root's library
+  # directories go first, as in the aarch64 build.
+  export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=loongarch64-linux-gnu -C link-arg=--sysroot=$sysroot -C link-arg=-fuse-ld=lld -C link-arg=-L$sysroot/usr/lib -C link-arg=-L$sysroot/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib -C link-arg=-Wl,--unresolved-symbols=ignore-in-object-files"
+}
+
 # Prints the canonical architecture of an ELF file, from its e_machine field.
 # Packaging reads the architecture from what it packages.
 denial_elf_arch() {
@@ -168,8 +289,9 @@ denial_elf_arch() {
   case "$machine" in
     62) printf '%s\n' x86_64 ;;
     183) printf '%s\n' aarch64 ;;
+    258) printf '%s\n' loongarch64 ;;
     *)
-      printf 'not an x86_64 or aarch64 ELF file: %s\n' "$1" >&2
+      printf 'not an x86_64, aarch64 or loongarch64 ELF file: %s\n' "$1" >&2
       return 1
       ;;
   esac

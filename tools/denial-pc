@@ -198,7 +198,8 @@ elif ((AVAILABLE_CPUS > 4)); then
 else
     DEFAULT_BUILD_JOBS=1
 fi
-if [[ "$DENIAL_ARCH" == aarch64 ]] && ((DEFAULT_BUILD_JOBS > 10)); then
+if [[ "$DENIAL_ARCH" == aarch64 || "$DENIAL_ARCH" == loongarch64 ]] \
+    && ((DEFAULT_BUILD_JOBS > 10)); then
     DEFAULT_BUILD_JOBS=10
 fi
 BUILD_JOBS="${DENIAL_BUILD_JOBS:-$DEFAULT_BUILD_JOBS}"
@@ -267,10 +268,13 @@ Environment:
   DENIAL_PC_DEDICATED_BUILDER
                      Set to 1 to use every CPU by default
   DENIAL_PC_XWAYLAND  Set to 0 to build and run without Xwayland (default: 1)
-  DENIAL_TARGET_ARCH  aarch64 on an x86-64 machine: cross-build bootstrap,
-                     build, the package commands and their parts
+  DENIAL_TARGET_ARCH  aarch64 or loongarch64 on an x86-64 machine:
+                     cross-build bootstrap, build, the package commands and
+                     their parts
   DENIAL_ARM64_SYSROOT
-                     Arch Linux ARM root a cross build links against
+                     Arch Linux ARM root an aarch64 cross build links against
+  DENIAL_LOONG64_SYSROOT
+                     loongarch64 root a loongarch64 cross build links against
 
 The production compositor is deniald and its native client is denialctl. The
 denial-nested binary is a separate visual topology harness and never acquires

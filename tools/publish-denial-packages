@@ -64,9 +64,11 @@ else
   indexes=(
     x86_64/denial.db x86_64/denial.db.sig
     aarch64/denial.db aarch64/denial.db.sig
+    loongarch64/denial.db loongarch64/denial.db.sig
     apt/dists/trixie/InRelease apt/dists/noble/InRelease
     rpm/fedora/44/x86_64/repodata/repomd.xml
     rpm/fedora/44/aarch64/repodata/repomd.xml
+    rpm/fedora/44/loongarch64/repodata/repomd.xml
     denial-repo-key.asc install.sh index.html
   )
 fi
@@ -90,7 +92,9 @@ if [[ "$PART" == phone ]]; then
   cp -a --reflink=auto -- "$SIGNED_ROOT/aarch64" "$stage/"
 else
   install -d -m 0755 "$stage/arch"
-  cp -a --reflink=auto -- "$SIGNED_ROOT/x86_64" "$SIGNED_ROOT/aarch64" "$stage/arch/"
+  cp -a --reflink=auto -- \
+    "$SIGNED_ROOT/x86_64" "$SIGNED_ROOT/aarch64" "$SIGNED_ROOT/loongarch64" \
+    "$stage/arch/"
   cp -a --reflink=auto -- "$SIGNED_ROOT/apt" "$SIGNED_ROOT/rpm" "$stage/"
   cp -a --reflink=auto -- \
     "$SIGNED_ROOT/denial-repo-key.asc" \

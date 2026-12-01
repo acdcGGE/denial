@@ -26,7 +26,7 @@ assert_mapping() {
     [[ "$(denial_flutter_engine_target release)" == denial_host_release ]] \
       || fail "$input release engine target mapping"
   else
-    [[ "$(denial_flutter_engine_target release)" == denial_host_release_arm64 ]] \
+    [[ "$(denial_flutter_engine_target release)" == "denial_host_release_$flutter" ]] \
       || fail "$input release engine target mapping"
   fi
 }
@@ -36,6 +36,9 @@ for alias in x86_64 amd64 x64; do
 done
 for alias in aarch64 arm64; do
   assert_mapping "$alias" aarch64 arm64
+done
+for alias in loongarch64 loong64; do
+  assert_mapping "$alias" loongarch64 loong64
 done
 
 denial_arch_configure aarch64 x86_64
@@ -49,8 +52,22 @@ denial_arch_configure aarch64 x86_64
 [[ "$(denial_flutter_engine_target release)" == denial_linux_arm64_release \
   && "$(denial_flutter_host_engine_target release)" == denial_host_release ]] \
   || fail 'cross engine target mapping'
+denial_arch_configure loongarch64 x86_64
+[[ "$DENIAL_CROSS" == 1 && "$DENIAL_ARCH" == loongarch64 \
+  && "$DENIAL_HOST_ARCH" == x86_64 ]] || fail 'loongarch64 cross mapping'
+[[ "$DENIAL_RUST_TARGET" == loongarch64-unknown-linux-gnu ]] \
+  || fail 'loongarch64 cross Rust target mapping'
+[[ "$DENIAL_FLUTTER_PLATFORM" == linux-loong64 \
+  && "$DENIAL_HOST_FLUTTER_PLATFORM" == linux-x64 ]] \
+  || fail 'loongarch64 cross Flutter platform mapping'
+[[ "$(denial_flutter_engine_target release)" == denial_linux_loong64_release \
+  && "$(denial_flutter_host_engine_target release)" == denial_host_release ]] \
+  || fail 'loongarch64 cross engine target mapping'
 DENIAL_TARGET_ARCH=arm64 denial_arch_configure '' x86_64
 [[ "$DENIAL_CROSS" == 1 ]] || fail 'DENIAL_TARGET_ARCH did not select the target'
+DENIAL_TARGET_ARCH=loong64 denial_arch_configure '' x86_64
+[[ "$DENIAL_CROSS" == 1 && "$DENIAL_ARCH" == loongarch64 ]] \
+  || fail 'DENIAL_TARGET_ARCH did not select the loongarch64 target'
 if denial_arch_configure x86_64 aarch64 2>/dev/null; then
   fail 'unsupported cross build was accepted'
 fi
@@ -61,5 +78,30 @@ fi
 if denial_flutter_engine_target invalid 2>/dev/null; then
   fail 'unsupported engine mode was accepted'
 fi
+
+[[ "$(denial_deb_arch x86_64)" == amd64
+  && "$(denial_deb_arch aarch64)" == arm64
+  && "$(denial_deb_arch loongarch64)" == loong64 ]] \
+  || fail 'Debian architecture mapping'
+if denial_deb_arch riscv64 2>/dev/null; then
+  fail 'unsupported Debian architecture was accepted'
+fi
+[[ "$(denial_rpm_arch loongarch64)" == loongarch64 ]] \
+  || fail 'RPM architecture mapping'
+[[ "$(denial_engine_source_lock x86_64)" == SOURCE_LOCK.json
+  && "$(denial_engine_source_lock aarch64)" == SOURCE_LOCK.json
+  && "$(denial_engine_source_lock loongarch64)" == loong64-SOURCE_LOCK.json ]] \
+  || fail 'engine source-lock mapping'
+[[ "$(denial_package_formats x86_64 main)" == arch,deb,rpm,apk
+  && "$(denial_package_formats aarch64 main)" == arch,deb,rpm
+  && "$(denial_package_formats loongarch64 main)" == arch,deb,rpm
+  && "$(denial_package_formats loongarch64 dev)" == arch ]] \
+  || fail 'candidate package-format mapping'
+DENIAL_ARM64_SYSROOT=/arm64
+DENIAL_LOONG64_SYSROOT=/loong64
+[[ "$(denial_cross_sysroot aarch64)" == /arm64
+  && "$(denial_cross_sysroot loongarch64)" == /loong64
+  && -z "$(denial_cross_sysroot x86_64)" ]] \
+  || fail 'cross sysroot mapping'
 
 printf 'Architecture mappings passed.\n'

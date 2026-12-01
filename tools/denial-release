@@ -171,6 +171,7 @@ doctor() {
   local release_tag=''
   local validation_branch='main'
   local arm64_sysroot="${DENIAL_ARM64_SYSROOT:-/srv/denial-builder/sysroot/aarch64}"
+  local loong64_sysroot="${DENIAL_LOONG64_SYSROOT:-/srv/denial-builder/sysroot/loongarch64}"
   local required_commands=(
     aarch64-linux-gnu-gcc
     actionlint
@@ -191,6 +192,7 @@ doctor() {
     jq
     ld.lld
     lddtree
+    llvm-ar
     makechrootpkg
     makepkg
     makerepropkg
@@ -318,6 +320,12 @@ doctor() {
   else
     fail "no Arch Linux ARM sysroot at $arm64_sysroot; run tools/denial-builder sysroot"
   fi
+  if [[ -r "$loong64_sysroot/usr/lib/libc.so.6" \
+    && -d "$loong64_sysroot/usr/lib/pkgconfig" ]]; then
+    pass "loongarch64 sysroot: $loong64_sysroot"
+  else
+    fail "no loongarch64 sysroot at $loong64_sysroot; set DENIAL_LOONG64_SYSROOT"
+  fi
   check_bwrap_network_isolation
   check_nix_cache
 
@@ -411,6 +419,8 @@ source_audit() {
   local engine_dir="$ROOT/prebuilt/flutter-engine/linux-x64-release"
   local arm64_engine_dir="$ROOT/prebuilt/flutter-engine/linux-arm64-release"
   local arm64_manifest="$ROOT/packaging/arch/flutter-engine/manifest.aarch64.json"
+  local loong64_engine_dir="$ROOT/prebuilt/flutter-engine/linux-loong64-release"
+  local loong64_manifest="$ROOT/packaging/arch/flutter-engine/manifest.loongarch64.json"
   local engine_package_epoch
   local engine_package_version
   local flutter_tool_dir="$ROOT/prebuilt/flutter-tools/3.47.5"
@@ -429,6 +439,7 @@ source_audit() {
   local rust_toolchain_channel
   local status
   local source_lock="$ROOT/prebuilt/flutter-engine/SOURCE_LOCK.json"
+  local loong64_source_lock="$ROOT/prebuilt/flutter-engine/loong64-SOURCE_LOCK.json"
   local ui_dependency_bounds
   local ui_manifest="$ROOT/packaging/arch/ui-development/manifest.json"
   local ui_package_version
@@ -610,6 +621,23 @@ source_audit() {
     pass 'aarch64 engine manifest matches the x86_64 one apart from its artifacts'
   else
     fail 'aarch64 engine manifest differs from the x86_64 one beyond its artifacts'
+  fi
+  # The loongarch64 engine is cross-built from its own fork, so it carries a
+  # different source lock and has not run on loongarch64 hardware.
+  if jq -e '
+      .schema_version == 1
+      and .stage == "public-beta"
+      and .package.name == "denial-flutter-engine"
+      and .package.architecture == "loongarch64"
+      and .compatibility.flutter_engine_abi == "3.47.5.denial3"
+      and .assurances.loongarch64_hardware_verified == false
+      and (.assurances | has("x86_64_hardware_verified") | not)
+      and .source_lock.path == "prebuilt/flutter-engine/loong64-SOURCE_LOCK.json"
+      and .sources.flutter_repository == "https://github.com/acdcGGE/denial-flutter.git"
+    ' "$loong64_manifest" >/dev/null; then
+    pass 'loongarch64 engine manifest records its independent fork'
+  else
+    fail 'loongarch64 engine manifest is invalid'
   fi
   if jq -e '
       .schema_version == 1
@@ -829,6 +857,30 @@ source_audit() {
     "$(jq -r '.sources.skia_revision' "$manifest")" \
     "$(jq -r '.skia.upstream_revision' "$source_lock")"
   check_equal \
+    'loongarch64 manifest identifies its source lock' \
+    "$(jq -r '.source_lock.sha256' "$loong64_manifest")" \
+    "$(file_sha256 "$loong64_source_lock")"
+  check_equal \
+    'loongarch64 manifest uses its fork source-lock path' \
+    'prebuilt/flutter-engine/loong64-SOURCE_LOCK.json' \
+    "$(jq -r '.source_lock.path' "$loong64_manifest")"
+  check_equal \
+    'loongarch64 manifest identifies the Flutter fork commit' \
+    "$(jq -r '.sources.flutter_fork_revision' "$loong64_manifest")" \
+    "$(jq -r '.flutter.revision' "$loong64_source_lock")"
+  check_equal \
+    'loongarch64 manifest identifies the Flutter fork repository' \
+    "$(jq -r '.sources.flutter_repository' "$loong64_manifest")" \
+    "$(jq -r '.flutter.repository' "$loong64_source_lock")"
+  check_equal \
+    'loongarch64 manifest identifies the upstream Flutter compatibility revision' \
+    "$(jq -r '.sources.flutter_revision' "$loong64_manifest")" \
+    "$(jq -r '.flutter.upstream_revision' "$loong64_source_lock")"
+  check_equal \
+    'loongarch64 manifest identifies the Skia fork commit' \
+    "$(jq -r '.sources.skia_fork_revision' "$loong64_manifest")" \
+    "$(jq -r '.skia.revision' "$loong64_source_lock")"
+  check_equal \
     'UI manifest identifies the source lock' \
     "$(jq -r '.source_lock.sha256' "$ui_manifest")" \
     "$(file_sha256 "$source_lock")"
@@ -875,7 +927,7 @@ source_audit() {
   local abi_record="$ROOT/packaging/flutter-engine-abi.json"
   local abi_capability abi_manifest abi_field abi_pins
   abi_capability="$(jq -r '.capability' "$abi_record")"
-  for abi_manifest in "$manifest" "$arm64_manifest"; do
+  for abi_manifest in "$manifest" "$arm64_manifest" "$loong64_manifest"; do
     for abi_field in denial_embedder_header_sha256 generated_rust_bindings_sha256; do
       if [[ "$(jq -r ".abi.$abi_field" "$abi_manifest")" \
         == "$(jq -r ".$abi_field" "$abi_record")" ]]; then
@@ -912,6 +964,14 @@ source_audit() {
     'aarch64 engine checksum matches its generation manifest' \
     "$(jq -r '.artifacts.libflutter_engine_sha256' "$arm64_manifest")" \
     "$(awk 'NR == 1 { print $1 }' "$arm64_engine_dir/libflutter_engine.so.sha256")"
+  check_equal \
+    'loongarch64 GN arguments hash matches its generation manifest' \
+    "$(jq -r '.artifacts.gn_args_sha256' "$loong64_manifest")" \
+    "$(file_sha256 "$loong64_engine_dir/args.gn")"
+  check_equal \
+    'loongarch64 engine checksum matches its generation manifest' \
+    "$(jq -r '.artifacts.libflutter_engine_sha256' "$loong64_manifest")" \
+    "$(awk 'NR == 1 { print $1 }' "$loong64_engine_dir/libflutter_engine.so.sha256")"
 
   if git -C "$ROOT" ls-files --error-unmatch -- \
       prebuilt/flutter-engine/linux-x64-release/libflutter_engine.so \
@@ -926,6 +986,13 @@ source_audit() {
     fail 'generated aarch64 Flutter engine must not be tracked by Git'
   else
     pass 'generated aarch64 Flutter engine is not tracked by Git'
+  fi
+  if git -C "$ROOT" ls-files --error-unmatch -- \
+      prebuilt/flutter-engine/linux-loong64-release/libflutter_engine.so \
+      >/dev/null 2>&1; then
+    fail 'generated loongarch64 Flutter engine must not be tracked by Git'
+  else
+    pass 'generated loongarch64 Flutter engine is not tracked by Git'
   fi
   if git -C "$ROOT" ls-files --error-unmatch -- \
       prebuilt/flutter-engine/linux-x64-debug/libflutter_engine.so \
@@ -987,6 +1054,14 @@ source_audit() {
     'engine revision file matches generation manifest' \
     "$(jq -r '.sources.engine_artifact_revision' "$manifest")" \
     "$(< "$engine_dir/ENGINE_REVISION")"
+  check_equal \
+    'loongarch64 Flutter revision file matches its manifest' \
+    "$(jq -r '.sources.flutter_revision' "$loong64_manifest")" \
+    "$(< "$loong64_engine_dir/FLUTTER_REVISION")"
+  check_equal \
+    'loongarch64 engine revision file matches its manifest' \
+    "$(jq -r '.sources.engine_artifact_revision' "$loong64_manifest")" \
+    "$(< "$loong64_engine_dir/ENGINE_REVISION")"
 
   makepkg_audit_root="$(mktemp -d /tmp/denial-source-audit.XXXXXX)"
   [[ "$makepkg_audit_root" == /tmp/denial-source-audit.* ]] \
@@ -1019,6 +1094,15 @@ source_audit() {
   else
     fail 'aarch64 engine PKGBUILD source hashes failed'
   fi
+  if CARCH=loongarch64 \
+    BUILDDIR="$makepkg_audit_root/build" \
+    SRCDEST="$makepkg_audit_root/sources" \
+    makepkg --dir "$ROOT/packaging/arch/flutter-engine" \
+      --verifysource >/dev/null; then
+    pass 'loongarch64 engine PKGBUILD source hashes verify'
+  else
+    fail 'loongarch64 engine PKGBUILD source hashes failed'
+  fi
   if BUILDDIR="$makepkg_audit_root/build" \
     SRCDEST="$makepkg_audit_root/sources" \
     makepkg --dir "$ROOT/packaging/arch/ui-development" \
@@ -1033,6 +1117,7 @@ source_audit() {
     && bash -n \
     "$ROOT/tools/denial-pc" \
     "$ROOT/tools/assemble-denial-candidate" \
+    "$ROOT/tools/build-denial-cross-candidate" \
     "$ROOT/tools/denial-builder" \
     "$ROOT/tools/deny-denial-promotion-compile" \
     "$ROOT/tools/denial-release-key" \

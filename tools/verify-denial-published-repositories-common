@@ -74,15 +74,18 @@ fi
   gpg --batch --verify SHA256SUMS.sig SHA256SUMS
 )
 
-# x86_64 is always published; aarch64 is published beside it when present.
+# x86_64 is always published; the cross architectures follow when present.
 [[ -d "$SIGNED_ROOT/x86_64" ]] || fail 'the x86_64 Pacman repository is missing'
 architectures=(x86_64)
 if [[ -d "$SIGNED_ROOT/aarch64" ]]; then
   architectures+=(aarch64)
 fi
-declare -A deb_architecture=([x86_64]=amd64 [aarch64]=arm64)
+if [[ -d "$SIGNED_ROOT/loongarch64" ]]; then
+  architectures+=(loongarch64)
+fi
+declare -A deb_architecture=([x86_64]=amd64 [aarch64]=arm64 [loongarch64]=loong64)
 # Arch, Debian, and RPM packages for each architecture; Alpine for x86_64.
-declare -A direct_count=([x86_64]=12 [aarch64]=9)
+declare -A direct_count=([x86_64]=12 [aarch64]=9 [loongarch64]=9)
 release_architectures=()
 for architecture in "${architectures[@]}"; do
   release_architectures+=("${deb_architecture[$architecture]}")

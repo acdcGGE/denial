@@ -35,22 +35,24 @@ def replace_assignment(text, key, value):
     return text
 
 
-# Package architecture, prebuilt platform, manifest name, ELF machine. The
-# aarch64 engine joins once its release checksum is committed.
+# Package architecture, prebuilt platform, manifest name, ELF machine, and the
+# source lock that pins its engine. loongarch64 is built from its own fork.
 ARCHITECTURES = (
-    ("x86_64", "linux-x64", "manifest.json", 62),
-    ("aarch64", "linux-arm64", "manifest.aarch64.json", 183),
+    ("x86_64", "linux-x64", "manifest.json", 62, "SOURCE_LOCK.json"),
+    ("aarch64", "linux-arm64", "manifest.aarch64.json", 183, "SOURCE_LOCK.json"),
+    ("loongarch64", "linux-loong64", "manifest.loongarch64.json", 258,
+     "loong64-SOURCE_LOCK.json"),
 )
 
 
-def release_engine(root, lock, content_hash, platform, machine):
+def release_engine(root, lock, content_hash, platform, machine, engine_revision):
     engine_dir = root / f"prebuilt/flutter-engine/{platform}-release"
     args = engine_dir / "args.gn"
     engine = engine_dir / "libflutter_engine.so"
     engine_hash = digest(engine)
     if engine_hash != (engine_dir / "libflutter_engine.so.sha256").read_text().split()[0]:
         raise ValueError(f"{platform} release engine differs from its committed checksum")
-    if gn_value(args, "engine_version") != lock["flutter"]["revision"]:
+    if gn_value(args, "engine_version") != engine_revision:
         raise ValueError(f"{platform} release GN graph differs from the Flutter lock")
     if gn_value(args, "skia_version") != lock["skia"]["revision"]:
         raise ValueError(f"{platform} release GN graph differs from the Skia lock")
@@ -70,31 +72,44 @@ def release_engine(root, lock, content_hash, platform, machine):
 def refresh(root, flutter, skia, check=False):
     lock_path = root / "prebuilt/flutter-engine/SOURCE_LOCK.json"
     lock = json.loads(lock_path.read_text())
+    locks = {"SOURCE_LOCK.json": lock_path}
+    for architecture, _, _, _, lock_name in ARCHITECTURES:
+        if lock_name not in locks:
+            locks[lock_name] = root / f"prebuilt/flutter-engine/{lock_name}"
     for name, source in (("flutter", flutter), ("skia", skia)):
         if command("git", "-C", str(source), "rev-parse", "HEAD") != lock[name]["revision"]:
             raise ValueError(f"{name} HEAD differs from the source lock")
         if command("git", "-C", str(source), "status", "--porcelain"):
             raise ValueError(f"{name} has uncommitted inputs")
-    content_hash = command(str(flutter / "bin/internal/content_aware_hash.sh"))
+    main_content_hash = command(str(flutter / "bin/internal/content_aware_hash.sh"))
     engines = {}
-    for architecture, platform, manifest_name, machine in ARCHITECTURES:
+    for architecture, platform, manifest_name, machine, lock_name in ARCHITECTURES:
         checksum = root / f"prebuilt/flutter-engine/{platform}-release/libflutter_engine.so.sha256"
         if architecture != "x86_64" and not checksum.exists():
             continue
-        engines[architecture] = (manifest_name, *release_engine(root, lock, content_hash, platform, machine))
+        architecture_lock = json.loads(locks[lock_name].read_text())
+        content_hash = architecture_lock["flutter"].get("content_hash", main_content_hash)
+        engine_revision = architecture_lock["flutter"].get(
+            "engine_revision", architecture_lock["flutter"]["revision"])
+        engines[architecture] = (
+            manifest_name, lock_name,
+            *release_engine(root, architecture_lock, content_hash, platform, machine, engine_revision))
     outputs = {}
     directory = root / "packaging/arch/flutter-engine"
     recipe = (directory / "PKGBUILD").read_text()
     template = json.loads((directory / "manifest.json").read_text())
-    for architecture, (manifest_name, args, engine_hash, build_id) in engines.items():
+    for architecture, (manifest_name, lock_name, args, engine_hash, build_id) in engines.items():
+        architecture_lock = json.loads(locks[lock_name].read_text())
         path = directory / manifest_name
         manifest = json.loads(path.read_text()) if path.exists() else json.loads(json.dumps(template))
         manifest["package"]["architecture"] = architecture
-        manifest["source_lock"]["sha256"] = digest(lock_path)
+        manifest["source_lock"]["sha256"] = digest(locks[lock_name])
+        manifest["source_lock"]["path"] = f"prebuilt/flutter-engine/{lock_name}"
         for name in ("flutter", "skia"):
-            manifest["sources"][f"{name}_fork_revision"] = lock[name]["revision"]
-            manifest["sources"][f"{name}_repository"] = lock[name]["repository"]
-        manifest["sources"]["engine_content_hash"] = content_hash
+            manifest["sources"][f"{name}_fork_revision"] = architecture_lock[name]["revision"]
+            manifest["sources"][f"{name}_repository"] = architecture_lock[name]["repository"]
+        manifest["sources"]["engine_content_hash"] = architecture_lock["flutter"].get(
+            "content_hash", main_content_hash)
         manifest["abi"]["denial_embedder_header_sha256"] = digest(
             flutter / "engine/src/flutter/shell/platform/embedder/embedder.h")
         manifest["abi"]["generated_rust_bindings_sha256"] = digest(

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "stage": "public-beta",
+  "generation": "flutter-3.47.5-engine-1d76c81b-denial-r1-loong64",
+  "package": {
+    "name": "denial-flutter-engine",
+    "version_source": "denial-release-tag",
+    "epoch": 1,
+    "architecture": "loongarch64"
+  },
+  "compatibility": {
+    "flutter_engine_abi": "3.47.5.denial3"
+  },
+  "sources": {
+    "flutter_version": "3.47.5",
+    "flutter_revision": "43820dd6744d93065e49d8f96b954186a7173bab",
+    "engine_artifact_revision": "1d76c81bb8795a6ae93ab0de20f6beae4e05c724",
+    "engine_content_hash": "17c17ecff0c289efdf6d8df7816fd4d182f45944",
+    "dart_version": "3.13.4",
+    "dart_revision": "78b291170b8b0933c7775c405da9b74e35a14cbd",
+    "skia_revision": "8df24be66531469e576a806749a0202ae26b8d08",
+    "flutter_repository": "https://github.com/acdcGGE/denial-flutter.git",
+    "flutter_fork_revision": "59efb2fc65b417d315ed6a85d8e41dd8af2205d9",
+    "skia_repository": "https://github.com/denialwm/skia.git",
+    "skia_fork_revision": "5b495e3e15a59ee76af882d83316d351654c1e88"
+  },
+  "source_lock": {
+    "path": "prebuilt/flutter-engine/loong64-SOURCE_LOCK.json",
+    "sha256": "855877f8f7888045d681f07f7444396a3259a4f08246ffe48df9c7f074f70f16"
+  },
+  "abi": {
+    "official_embedder_header_sha256": "94122469b254a932394bb5bb5c625317426eefd6e23d4366e32372c70ac5be37",
+    "denial_embedder_header_sha256": "ec19de2d897cf5d20686711ed70da91a4b3a95192c22cb80f66426bad7f2ff53",
+    "generated_rust_bindings_sha256": "526a05b0ad7eba363b00fbaea36d9aa0aa9c4a1d05f9435f75652b89f5907ac1"
+  },
+  "artifacts": {
+    "gn_args_sha256": "ca49c151a676afb4d97e347757212482d55c9102fd4bfc07b6fbbb049a1199cc",
+    "libflutter_engine_sha256": "0de4f38bb28ce136032d3434969515fb3298c4bee1f13c5bd19604e80155dfe5",
+    "libflutter_engine_build_id": "19a7ca7f48cc5bfa6964d0224d29ccb1b075f079",
+    "icudtl_sha256": "998367809a821d595928089c197b3f7959f0420f81f79d4d0daee53378492ed5"
+  },
+  "assurances": {
+    "source_tree_equality_verified": false,
+    "source_build_verified": true,
+    "unit_tests_verified": false,
+    "offline_source_closure": false,
+    "reproducible_package": false,
+    "signed_generation_tags": false,
+    "loongarch64_hardware_verified": false
+  }
+}

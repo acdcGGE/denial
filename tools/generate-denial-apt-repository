@@ -57,7 +57,8 @@ for package_root in "${package_roots[@]}"; do
   ((${#packages[@]} == 3)) \
     || fail "expected three Debian packages in $package_root, found ${#packages[@]}"
   root_architecture="$(dpkg-deb --field "${packages[0]}" Architecture)"
-  [[ "$root_architecture" == amd64 || "$root_architecture" == arm64 ]] \
+  [[ "$root_architecture" == amd64 || "$root_architecture" == arm64 \
+    || "$root_architecture" == loong64 ]] \
     || fail "$(basename -- "${packages[0]}") targets $root_architecture"
   [[ -z "${architecture_packages[$root_architecture]+set}" ]] \
     || fail "two package roots hold $root_architecture packages"
