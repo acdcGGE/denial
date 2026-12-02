@@ -44,6 +44,38 @@ Dart 3.13.4 由脚本下载，仅供 `pub`。
 
 `kit` 阶段生成设备端插件构建套件（`$WORK/apps/plugin-build-kit`）与 loong64 Dart SDK。
 
+## 预构建引擎与全托管 CI
+
+引擎（Impeller/Vulkan + 宿主工具 + Dart SDK + sysroot）体积大、耗时长，不适合在
+GitHub-hosted runner 上现场编译。一次完整构建后打包成引擎产物：
+
+```bash
+./contrib/loong64/package-engine-bundle.sh
+# 产物: $WORK/denial-loong64-engine-<engine revision>.tar.zst（含 sysroot）
+# 只要引擎与工具链、sysroot 另行提供时: --without-sysroot
+```
+
+之后任何一台装有宿主工具（clang/lld/llvm/ninja/pkg-config/rustup）的机器都能跳过
+引擎编译：
+
+```bash
+ENGINE_BUNDLE=/path/denial-loong64-engine-<rev>.tar.zst ./contrib/loong64/build.sh all
+```
+
+设置 `ENGINE_BUNDLE` 后，`all` 依次执行 `env bundle tool shell rust settings kit
+payload`；`bundle` 把产物解包到 `WORK`，校验 `loong64-SOURCE_LOCK.json` 中的
+engine revision，并重建 local-engine 视图。`ENGINE_BUNDLE` 也可以是目录或 URL。
+
+CI：
+
+- `.github/workflows/loong64-engine.yml`（self-hosted、手动）编译引擎并把
+  `denial-loong64-engine-<rev>.tar.zst` 发布为 tag
+  `loong64-engine-<rev>` 的 Release 资产。
+- `.github/workflows/loong64.yml`（`ubuntu-24.04`）按 lock 中的 engine revision
+  下载该资产，在 hosted runner 上完成 shell、Rust、Settings、插件套件、payload
+  与 pacman 包。可用仓库变量 `DENIAL_LOONG64_ENGINE_BUNDLE_URL` 或手动触发参数
+  覆盖下载地址。
+
 ## 关键改动
 
 - 引擎 patch：loong64 GN/CPU/Dart ABI/sysroot，以及 `--no-as-needed`

@@ -1,0 +1,106 @@
+name: Build the loongarch64 engine bundle
+run-name: loongarch64 engine bundle at ${{ github.sha }}
+
+# The engine build needs the persistent cache and 20G+ of workspace, so it
+# stays on the dedicated builder. It runs rarely (when the Flutter fork lock
+# advances) and publishes its output as a release asset tagged
+# loong64-engine-<engine revision>; loong64.yml consumes that asset on a
+# GitHub-hosted runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 发布为 Release 资产
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: denial-loong64-builder
+  cancel-in-progress: false
+
+jobs:
+  bundle:
+    name: Build and publish the engine bundle
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - denial-builder
+    timeout-minutes: 360
+
+    env:
+      WORK: /srv/denial-builder/cache/loong64
+      SYSROOT: /srv/denial-builder/sysroot/loongarch64
+      FLUTTER: /srv/denial-builder/cache/flutter-loong64
+      JOBS: '16'
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify architecture mappings
+        shell: bash
+        run: tools/test-denial-architecture
+
+      - name: Build the loongarch64 and host engines
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./contrib/loong64/build.sh env engine 2>&1 \
+            | tee "$RUNNER_TEMP/loong64-engine-build.txt"
+
+      - name: Package the engine bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=$(python3 - <<'PY'
+          import json
+          print(json.load(open('prebuilt/flutter-engine/loong64-SOURCE_LOCK.json'))
+                ['flutter']['engine_revision'])
+          PY
+          )
+          ./contrib/loong64/package-engine-bundle.sh \
+            --output "$RUNNER_TEMP/denial-loong64-engine-$revision.tar.zst" \
+            2>&1 | tee "$RUNNER_TEMP/loong64-engine-bundle.txt"
+
+      - name: Publish the engine bundle
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          revision=$(python3 - <<'PY'
+          import json
+          print(json.load(open('prebuilt/flutter-engine/loong64-SOURCE_LOCK.json'))
+                ['flutter']['engine_revision'])
+          PY
+          )
+          tag="loong64-engine-$revision"
+          asset="$RUNNER_TEMP/denial-loong64-engine-$revision.tar.zst"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" "$asset.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "$asset" "$asset.sha256" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Denial loongarch64 engine $revision" \
+              --notes "预构建的 loongarch64 Flutter 引擎、宿主工具、Flutter SDK 与 sysroot。由 loong64-engine.yml 生成，供 loong64.yml 在 GitHub-hosted runner 上使用。"
+          fi
+
+      - name: Upload the bundle logs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: denial-loong64-engine-logs-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/loong64-engine-build.txt
+            ${{ runner.temp }}/loong64-engine-bundle.txt
+          if-no-files-found: warn
+          retention-days: 14

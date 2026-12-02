@@ -3,7 +3,8 @@
 #
 # 用法:
 #   ./contrib/loong64/build.sh <stage> [stage...]
-#   stage: env | engine | tool | shell | rust | settings | kit | payload | all
+#   stage: env | bundle | engine | tool | shell | rust | settings | kit | payload | all
+#   设置 ENGINE_BUNDLE 后 all 会先解包引擎，再执行 tool..payload（不编译引擎）。
 #
 # 可覆盖的环境变量:
 #   WORK           构建根目录            (默认 ${XDG_CACHE_HOME:-~/.cache}/denial-loong64)
@@ -13,13 +14,23 @@
 #   FLUTTER_URL    flutter 仓库地址       (默认 https://github.com/acdcGGE/denial-flutter.git)
 #   GN             gn 可执行文件         (默认 PATH 中的 gn)
 #   JOBS           并行度                (默认 16)
+#   ENGINE_BUNDLE  预构建引擎包          (目录、tar 包或 URL；设置后跳过引擎编译)
+#   ENGINE_BUNDLE_ALLOW_MISMATCH
+#                  设为 1 时不校验引擎包与 loong64-SOURCE_LOCK 的版本一致
+#   TOOL_DART_URL  工具用 Dart SDK 下载地址 (默认 storage.flutter-io.cn)
 set -euo pipefail
 
 DENIAL_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/denial-loong64}
 SYSROOT=${SYSROOT:-$WORK/sysroot}
 SYSROOT_URL=${SYSROOT_URL:-}
-FLUTTER=${FLUTTER:-$WORK/flutter}
+ENGINE_BUNDLE=${ENGINE_BUNDLE:-}
+# 引擎包自带 Flutter 检出（checkout/），未显式指定 FLUTTER 时直接使用它。
+if [ -n "$ENGINE_BUNDLE" ] && [ -z "${FLUTTER:-}" ]; then
+  FLUTTER=$WORK/checkout
+else
+  FLUTTER=${FLUTTER:-$WORK/flutter}
+fi
 FLUTTER_URL=${FLUTTER_URL:-https://github.com/acdcGGE/denial-flutter.git}
 GN=${GN:-gn}
 JOBS=${JOBS:-16}
@@ -40,13 +51,24 @@ DART_SDK_OUT=$WORK/dart-sdk-loong64
 log() { printf '\n=== %s ===\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# rustup 默认源在部分网络下不可达，默认走国内镜像（可用环境变量覆盖）
+ensure_rust_target() {
+  export RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER:-https://rsproxy.cn}
+  export RUSTUP_UPDATE_ROOT=${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}
+  if [ ! -d "$(rustc --print sysroot)/lib/rustlib/$TARGET_TRIPLE" ]; then
+    rustup target add "$TARGET_TRIPLE"
+  fi
+}
+
 stage_env() {
   log "检查构建环境"
   local missing=()
   for t in clang clang++ llvm-ar ninja pkg-config python3 curl unzip git rustup; do
     command -v "$t" >/dev/null || missing+=("$t")
   done
-  command -v "$GN" >/dev/null || missing+=("gn")
+  if [ -z "$ENGINE_BUNDLE" ]; then
+    command -v "$GN" >/dev/null || missing+=("gn")
+  fi
   if [ ${#missing[@]} -gt 0 ]; then
     cat >&2 <<EOF
 缺少命令: ${missing[*]}
@@ -57,6 +79,13 @@ stage_env() {
   rustup target add loongarch64-unknown-linux-gnu
 EOF
     exit 1
+  fi
+
+  if [ -n "$ENGINE_BUNDLE" ]; then
+    # 预构建引擎包自带 sysroot 与 Flutter 检出；这里只准备 Rust 目标，
+    # 其余校验在 bundle 阶段解包后完成。
+    ensure_rust_target
+    return
   fi
 
   if [ ! -d "$SYSROOT/usr/lib" ]; then
@@ -78,12 +107,7 @@ EOF
     pkg-config --exists "$p" || die "sysroot 缺少 pkg-config 依赖: $p"
   done
 
-  # rustup 默认源在部分网络下不可达，默认走国内镜像（可用环境变量覆盖）
-  export RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER:-https://rsproxy.cn}
-  export RUSTUP_UPDATE_ROOT=${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}
-  if [ ! -d "$(rustc --print sysroot)/lib/rustlib/$TARGET_TRIPLE" ]; then
-    rustup target add "$TARGET_TRIPLE"
-  fi
+  ensure_rust_target
 
   if [ ! -d "$FLUTTER/engine/src" ]; then
     git clone --depth 1 -b loong64-cross-build "$FLUTTER_URL" "$FLUTTER"
@@ -304,7 +328,13 @@ stage_engine() {
       flutter/shell/platform/linux:publish_headers_linux || true
   [ -x "$HOST_OUT/dartvm" ] || die "host 引擎构建失败"
 
-  # 生成 flutter 交叉构建视图
+  prepare_engine_view
+}
+
+# 由 target/host 输出目录重建 flutter_tools 的 local-engine 视图。
+# ENGINE_BUNDLE 模式下产物的其余部分来自预构建引擎包，但视图必须按当前 WORK
+# 重新生成（其中的符号链接指向本机路径）。
+prepare_engine_view() {
   rm -rf "$VIEW"; mkdir -p "$VIEW/out/denial_linux_loong64_release"
   ln -sfn "$ENGINE_SRC/flutter" "$VIEW/flutter"
   ln -sfn "$HOST_OUT" "$VIEW/out/denial_host_release"
@@ -316,13 +346,17 @@ stage_engine() {
   # 交叉构建使用 host 上按 loongarch64 目标生成的 product 版
   local cross_snap=$HOST_OUT/gen_snapshot_product_linux_loong64
   [ -x "$cross_snap" ] || die "缺少 host 交叉 gen_snapshot: $cross_snap"
+  mkdir -p "$TARGET_OUT/clang_x64"
   ln -sfn "$cross_snap" "$TARGET_OUT/clang_x64/gen_snapshot"
   ln -sfn "$cross_snap" "$TARGET_OUT/clang_x64/gen_snapshot_product"
+  # 引擎包不带 clang_x64/，视图里补上；已有该链接时覆盖为同一目标。
+  ln -sfn "$TARGET_OUT/clang_x64" "$VIEW/out/denial_linux_loong64_release/clang_x64"
   ln -sfn "$TARGET_OUT/clang_x64/gen_snapshot" "$VIEW/out/denial_linux_loong64_release/gen_snapshot"
   ln -sfn "$TARGET_OUT/clang_x64/gen_snapshot" "$VIEW/out/denial_linux_loong64_release/gen_snapshot_loong64"
 
   # assemble 需要 icudtl.dat 与 host 版 libflutter_linux_gtk.so（后者仅被复制，不参与运行）
   ICU_DATA=$ENGINE_SRC/flutter/third_party/icu/flutter/icudtl.dat
+  [ -f "$ICU_DATA" ] || die "缺少 icudtl.dat: $ICU_DATA"
   cp -f "$ICU_DATA" "$TARGET_OUT/icudtl.dat"
   ln -sfn "$TARGET_OUT/icudtl.dat" "$VIEW/out/denial_linux_loong64_release/icudtl.dat"
   cp -f "$ICU_DATA" "$HOST_OUT/icudtl.dat"
@@ -330,12 +364,119 @@ stage_engine() {
     cp -f "$TARGET_OUT/libflutter_linux_gtk.so" "$HOST_OUT/libflutter_linux_gtk.so"
 }
 
+# 解包预构建引擎（package-engine-bundle.sh 的产物），并重建 local-engine 视图。
+# 包内布局与 WORK 相同：checkout/、host-build/、sysroot/、icu80/、meta.json。
+stage_bundle() {
+  log "准备预构建引擎包"
+  [ -n "$ENGINE_BUNDLE" ] || die "bundle 阶段需要 ENGINE_BUNDLE（目录、tar 包或 URL）"
+  mkdir -p "$WORK"
+  local bundle=$ENGINE_BUNDLE
+  if [[ $bundle =~ ^https?:// ]]; then
+    local archive=$WORK/engine-bundle.download
+    curl -L --retry 3 -o "$archive" "$bundle"
+    bundle=$archive
+  fi
+
+  if [ -d "$bundle" ]; then
+    local src dst
+    src=$(cd "$bundle" && pwd -P)
+    dst=$(cd "$WORK" && pwd -P)
+    if [ "$src" != "$dst" ]; then
+      cp -a "$bundle/." "$WORK/"
+    fi
+  elif [ -f "$bundle" ]; then
+    case "$bundle" in
+      *.tar.zst|*.tzst) tar -I zstd -xf "$bundle" -C "$WORK" ;;
+      *.tar.gz|*.tgz) tar -xzf "$bundle" -C "$WORK" ;;
+      *.tar) tar -xf "$bundle" -C "$WORK" ;;
+      *) die "无法识别的引擎包格式: $bundle（支持目录、.tar、.tar.gz、.tar.zst）" ;;
+    esac
+  else
+    die "ENGINE_BUNDLE 不存在: $bundle"
+  fi
+
+  [ -f "$TARGET_OUT/libflutter_engine.so" ] || \
+    die "引擎包缺少 $TARGET_OUT/libflutter_engine.so"
+  [ -x "$HOST_OUT/dartvm" ] || die "引擎包缺少 $HOST_OUT/dartvm"
+  [ -x "$HOST_OUT/gen_snapshot_product_linux_loong64" ] || \
+    die "引擎包缺少 $HOST_OUT/gen_snapshot_product_linux_loong64"
+  [ -f "$TARGET_OUT/dart-sdk/lib/core/core.dart" ] || \
+    die "引擎包缺少目标 Dart SDK: $TARGET_OUT/dart-sdk"
+  [ -d "$SYSROOT/usr/lib" ] || \
+    die "引擎包缺少 sysroot（$SYSROOT）；可改用 SYSROOT_URL 或在打包时包含 sysroot"
+  [ -d "$SYSROOT/usr/lib/pkgconfig" ] || \
+    die "引擎包 sysroot 缺少 pkg-config 元数据: $SYSROOT/usr/lib/pkgconfig"
+
+  # 引擎包也可能不带 sysroot；把自带的 ICU 80 装进去，供链接与打包使用。
+  if [ -d "$WORK/icu80/lib" ]; then
+    local lib=$SYSROOT/usr/lib f
+    for f in libicuuc.so.80.0.1 libicui18n.so.80.0.1 libicudata.so.80.0.1; do
+      [ -f "$lib/$f" ] || install -m755 "$WORK/icu80/lib/$f" "$lib/"
+    done
+    ( cd "$lib" && \
+      ln -sfn libicuuc.so.80.0.1 libicuuc.so.80 && ln -sfn libicuuc.so.80 libicuuc.so && \
+      ln -sfn libicui18n.so.80.0.1 libicui18n.so.80 && ln -sfn libicui18n.so.80 libicui18n.so && \
+      ln -sfn libicudata.so.80.0.1 libicudata.so.80 && ln -sfn libicudata.so.80 libicudata.so )
+  fi
+
+  local version_file=$FLUTTER/bin/internal/engine.version
+  [ -f "$version_file" ] || die "引擎包缺少 Flutter 元数据: $version_file"
+  local actual_engine
+  actual_engine=$(tr -d '[:space:]' < "$version_file")
+  local lock=$DENIAL_ROOT/prebuilt/flutter-engine/loong64-SOURCE_LOCK.json
+  if [ "${ENGINE_BUNDLE_ALLOW_MISMATCH:-0}" != 1 ]; then
+    # lock 的 flutter.engine_revision 是 GN 参数里的 engine_version，与框架
+    # bin/internal/engine.version（上游引擎修订）不是同一个值；分别校验。
+    if [ -f "$lock" ]; then
+      local lock_engine lock_flutter
+      lock_engine=$(python3 -c \
+        'import json,sys; print(json.load(open(sys.argv[1]))["flutter"]["engine_revision"])' \
+        "$lock")
+      lock_flutter=$(python3 -c \
+        'import json,sys; print(json.load(open(sys.argv[1]))["flutter"]["revision"])' \
+        "$lock")
+      local args_gn=$TARGET_OUT/args.gn
+      if [ -f "$args_gn" ]; then
+        [ "$(sed -n 's/^engine_version = "\(.*\)"$/\1/p' "$args_gn")" = "$lock_engine" ] || \
+          die "引擎包 args.gn 的 engine_version 与 lock 中的 $lock_engine 不一致（设 ENGINE_BUNDLE_ALLOW_MISMATCH=1 可跳过）"
+      fi
+      if [ -f "$WORK/meta.json" ]; then
+        local meta_flutter
+        meta_flutter=$(python3 -c \
+          'import json,sys; print(json.load(open(sys.argv[1])).get("flutter_revision",""))' \
+          "$WORK/meta.json")
+        [ -z "$meta_flutter" ] || [ "$meta_flutter" = "$lock_flutter" ] || \
+          die "引擎包的 Flutter 修订 $meta_flutter 与 lock 中的 $lock_flutter 不一致"
+      fi
+    fi
+    if [ -f "$WORK/meta.json" ]; then
+      local meta_engine
+      meta_engine=$(python3 -c \
+        'import json,sys; print(json.load(open(sys.argv[1])).get("engine_revision",""))' \
+        "$WORK/meta.json")
+      [ -z "$meta_engine" ] || [ "$meta_engine" = "$actual_engine" ] || \
+        die "引擎包的 engine_revision $meta_engine 与 checkout 中的 $actual_engine 不一致"
+    fi
+  fi
+  if [ -f "$WORK/meta.json" ]; then
+    printf '引擎包元数据:\n'; cat "$WORK/meta.json"
+  fi
+
+  # 引擎阶段会为 flutter_tools 放一个 pubspec 覆盖文件；旧包可能没有。
+  mkdir -p "$FLUTTER/packages/flutter_tools"
+  [ -f "$FLUTTER/packages/flutter_tools/pubspec_overrides.yaml" ] || \
+    cp "$DENIAL_ROOT/contrib/loong64/flutter_tools-pubspec_overrides.yaml" \
+      "$FLUTTER/packages/flutter_tools/pubspec_overrides.yaml"
+
+  prepare_engine_view
+}
+
 ensure_tool_dart() {
   local dartsdk=$WORK/tool-dart-sdk/dart-sdk
   if [ ! -x "$dartsdk/bin/dart" ]; then
     mkdir -p "$WORK/tool-dart-sdk"
     local zip=$WORK/tool-dart.zip
-    local url=https://storage.flutter-io.cn/dart-archive/channels/stable/release/3.13.4/sdk/dartsdk-linux-x64-release.zip
+    local url=${TOOL_DART_URL:-https://storage.flutter-io.cn/dart-archive/channels/stable/release/3.13.4/sdk/dartsdk-linux-x64-release.zip}
     if command -v aria2c >/dev/null; then
       aria2c -x4 -s4 -o tool-dart.zip -d "$WORK" "$url"
     else
@@ -624,7 +765,11 @@ stage_payload() {
 for s in "$@"; do
   case "$s" in
     env) stage_env ;;
-    engine) stage_engine ;;
+    bundle) stage_bundle ;;
+    engine)
+      [ -z "$ENGINE_BUNDLE" ] || \
+        die "ENGINE_BUNDLE 已设置，跳过引擎编译；如需重建请先 unset ENGINE_BUNDLE"
+      stage_engine ;;
     tool) stage_tool ;;
     shell) stage_shell ;;
     rust) stage_rust ;;
@@ -632,8 +777,13 @@ for s in "$@"; do
     kit) stage_kit ;;
     payload) stage_payload ;;
     all)
-      stage_env; stage_engine; stage_tool; stage_shell; stage_rust; \
-        stage_settings; stage_kit; stage_payload ;;
+      if [ -n "$ENGINE_BUNDLE" ]; then
+        stage_env; stage_bundle; stage_tool; stage_shell; stage_rust; \
+          stage_settings; stage_kit; stage_payload
+      else
+        stage_env; stage_engine; stage_tool; stage_shell; stage_rust; \
+          stage_settings; stage_kit; stage_payload
+      fi ;;
     *) die "未知 stage: $s" ;;
   esac
 done

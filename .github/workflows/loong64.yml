@@ -1,45 +1,42 @@
 name: Build Denial for loongarch64
 run-name: Build loongarch64 at ${{ github.sha }}
 
-# loongarch64 is cross-built on the x86-64 builder, like aarch64, and is not
-# part of the x86_64/aarch64 branch validation or release promotion: it has no
-# hardware-qualified engine manifest yet. Pushes to loong64-* branches and
-# manual dispatches keep the cross build healthy.
+# loongarch64 is cross-built on GitHub-hosted x86-64 runners. The engine itself
+# is too large to build here (24G+ workspace, hours of Ninja), so it comes from
+# a prebuilt bundle published as a release asset by loong64-engine.yml.
+#
+# The bundle's host tools (dartvm, gen_snapshot, impellerc) were built on the
+# Arch builder, so the build runs inside archlinux:base-devel rather than on the
+# Ubuntu host. This keeps the host glibc/ICU ABI identical.
 
 on:
   push:
     branches:
       - 'loong64-*'
   workflow_dispatch:
+    inputs:
+      engine_bundle_url:
+        description: 引擎产物包 URL（留空则使用 loong64-SOURCE_LOCK 对应的 Release 资产）
+        required: false
+        type: string
 
 permissions:
   contents: read
 
-# The builder holds one loongarch64 cache and one engine checkout. Serialise
-# every loongarch64 build so two branches cannot rewrite the same tree.
 concurrency:
-  group: denial-loong64-builder
-  cancel-in-progress: false
+  group: denial-loong64-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     name: Cross-build the loongarch64 payload
-    runs-on:
-      - self-hosted
-      - linux
-      - x64
-      - denial-builder
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     env:
-      WORK: /srv/denial-builder/cache/loong64
-      SYSROOT: /srv/denial-builder/sysroot/loongarch64
-      # Optional: contrib/loong64/build.sh downloads and unpacks the sysroot
-      # when SYSROOT is absent. Provisioning the root beside the aarch64 one
-      # is preferred.
-      SYSROOT_URL: ${{ vars.DENIAL_LOONG64_SYSROOT_URL }}
-      FLUTTER: /srv/denial-builder/cache/flutter-loong64
-      JOBS: '16'
+      WORK_HOST: ${{ runner.temp }}/denial-loong64
+      ENGINE_BUNDLE_URL: ${{ inputs.engine_bundle_url || vars.DENIAL_LOONG64_ENGINE_BUNDLE_URL }}
+      TOOL_DART_URL: https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.4/sdk/dartsdk-linux-x64-release.zip
 
     steps:
       - name: Check out the pushed commit
@@ -52,30 +49,94 @@ jobs:
         shell: bash
         run: tools/test-denial-architecture
 
-      - name: Cross-build the payload
+      - name: Free disk space
         shell: bash
         run: |
           set -euo pipefail
-          ./contrib/loong64/build.sh all 2>&1 \
-            | tee "$RUNNER_TEMP/loong64-build.txt"
+          sudo rm -rf --one-file-system \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /usr/local/graalvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
 
-      - name: Build pacman packages
+      - name: Resolve the prebuilt engine bundle
+        id: bundle
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          engine_rev=$(python3 - <<'PY'
+          import json
+          print(json.load(open('prebuilt/flutter-engine/loong64-SOURCE_LOCK.json'))
+                ['flutter']['engine_revision'])
+          PY
+          )
+          asset="denial-loong64-engine-${engine_rev}.tar.zst"
+          destination="$RUNNER_TEMP/$asset"
+          if [[ -n "${ENGINE_BUNDLE_URL:-}" ]]; then
+            curl -L --retry 3 -o "$destination" "$ENGINE_BUNDLE_URL"
+          else
+            tag="loong64-engine-${engine_rev}"
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              printf '::error::Release %s is missing; run the "Build the loongarch64 engine bundle" workflow first, or set DENIAL_LOONG64_ENGINE_BUNDLE_URL.\n' "$tag"
+              exit 1
+            fi
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --dir "$RUNNER_TEMP"
+          fi
+          printf 'name=%s\n' "$asset" >>"$GITHUB_OUTPUT"
+          printf 'path=%s\n' "$destination" >>"$GITHUB_OUTPUT"
+          ls -lh "$destination"
+
+      - name: Cross-build the payload and packages
+        shell: bash
+        env:
+          ENGINE_BUNDLE_NAME: ${{ steps.bundle.outputs.name }}
         run: |
           set -euo pipefail
           version="$(git describe --tags --abbrev=0 --match 'v[0-9]*' \
             | sed -e 's/^v//' -e 's/-loong64$//')"
-          ./contrib/loong64/package-pkg.sh "$version" 2>&1 \
-            | tee "$RUNNER_TEMP/loong64-packages.txt"
+          docker run --rm --name denial-loong64 \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$RUNNER_TEMP:/runner-temp" \
+            -w /workspace \
+            -e WORK=/runner-temp/denial-loong64 \
+            -e ENGINE_BUNDLE="/runner-temp/$ENGINE_BUNDLE_NAME" \
+            -e TOOL_DART_URL \
+            -e JOBS=4 \
+            -e PKGVER="$version" \
+            archlinux:base-devel \
+            bash -lc '
+              set -euo pipefail
+              export RUSTUP_DIST_SERVER=https://static.rust-lang.org
+              export RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+              pacman -Syu --noconfirm --needed \
+                clang lld llvm ninja gn pkgconf python curl unzip git rustup \
+                cmake nasm zstd libarchive file binutils flatbuffers
+              ./contrib/loong64/build.sh all 2>&1 \
+                | tee /runner-temp/loong64-build.txt
+              rm -f "$ENGINE_BUNDLE"
+              ./contrib/loong64/package-pkg.sh "$PKGVER" 2>&1 \
+                | tee /runner-temp/loong64-packages.txt
+            '
+
+      - name: Hand the build tree back to the runner user
+        if: always()
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" \
+            "$GITHUB_WORKSPACE" "$WORK_HOST" 2>/dev/null || true
 
       - name: Collect the payload, packages and logs
         shell: bash
         run: |
           set -euo pipefail
           install -d -m 0755 "$RUNNER_TEMP/loong64-artifacts"
-          install -m 0644 "$WORK/denial-linux-loong64.tar.gz" \
+          install -m 0644 "$WORK_HOST/denial-linux-loong64.tar.gz" \
             "$RUNNER_TEMP/loong64-artifacts/"
-          install -m 0644 "$WORK"/pkgs/*.pkg.tar.zst \
+          install -m 0644 "$WORK_HOST"/pkgs/*.pkg.tar.zst \
             "$RUNNER_TEMP/loong64-artifacts/"
           install -m 0644 \
             "$RUNNER_TEMP/loong64-build.txt" \
