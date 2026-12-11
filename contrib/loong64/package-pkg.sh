@@ -63,7 +63,8 @@ finish_package() { # $1=root $2=pkgname $3=pkgver $4=pkgdesc $5=extra_pkginfo
 stage_engine() {
   log "打包 denial-flutter-engine"
   local root=$WORK/pkg/denial-flutter-engine
-  rm -rf "$root"; mkdir -p "$root"
+  [ ! -e "$root" ] || mv -- "$root" "$root.old.$$"
+  mkdir -p "$root"
   install -Dm755 "$ENGINE_OUT/libflutter_engine.so" \
     "$root/usr/lib/denial/flutter/lib/libflutter_engine.so"
   install -Dm644 "$ENGINE_OUT/icudtl.dat" \
@@ -73,7 +74,7 @@ stage_engine() {
       "$root/usr/lib/denial/flutter/bin/dartaotruntime"
   # 设备端 Dart SDK：插件构建套件从 PATH 发现 dart，并链接它的 SDK 根目录。
   if [ -d "$WORK/dart-sdk-loong64" ]; then
-    cp -a "$WORK/dart-sdk-loong64" "$root/usr/lib/denial/flutter/dart-sdk"
+    cp -a --no-preserve=timestamps "$WORK/dart-sdk-loong64" "$root/usr/lib/denial/flutter/dart-sdk"
     chmod -R u=rwX,go=rX "$root/usr/lib/denial/flutter/dart-sdk"
     install -d "$root/usr/bin"
     ln -sfn ../lib/denial/flutter/dart-sdk/bin/dart "$root/usr/bin/dart"
@@ -98,9 +99,10 @@ stage_engine() {
     ln -sfn libicuuc.so.80.0.1 "$root/usr/lib/denial/flutter/lib/libicuuc.so.80"
     ln -sfn libicui18n.so.80.0.1 "$root/usr/lib/denial/flutter/lib/libicui18n.so.80"
     ln -sfn libicudata.so.80.0.1 "$root/usr/lib/denial/flutter/lib/libicudata.so.80"
-    install -Dm644 /dev/stdin "$root/etc/ld.so.conf.d/denial-flutter-engine.conf" <<'EOF'
-/usr/lib/denial/flutter/lib
-EOF
+    mkdir -p "$root/etc/ld.so.conf.d"
+    printf '/usr/lib/denial/flutter/lib\n' \
+      > "$root/etc/ld.so.conf.d/denial-flutter-engine.conf"
+    chmod 644 "$root/etc/ld.so.conf.d/denial-flutter-engine.conf"
   else
     die "缺少 ICU 80 库: $icuuc（请设置 SYSROOT，或先运行 build.sh engine）"
   fi
@@ -179,7 +181,8 @@ depend = libwebp"
 stage_denial() {
   log "打包 $PKGNAME"
   local root=$WORK/pkg/$PKGNAME
-  rm -rf "$root"; mkdir -p "$root"
+  [ ! -e "$root" ] || mv -- "$root" "$root.old.$$"
+  mkdir -p "$root"
   install -Dm755 "$RUST_REL/deniald"   "$root/usr/bin/deniald"
   install -Dm755 "$RUST_REL/denialctl" "$root/usr/bin/denialctl"
   install -Dm755 "$RUST_REL/denial-portal" "$root/usr/bin/denial-portal"
@@ -195,7 +198,7 @@ stage_denial() {
 
   install -dm755 "$root/usr/lib/denial/flutter/lib" "$root/usr/lib/denial/flutter/data"
   install -m755 "$SHELL_OUT/lib/libapp.so" "$root/usr/lib/denial/flutter/lib/libapp.so"
-  cp -a "$SHELL_OUT/flutter_assets" "$root/usr/lib/denial/flutter/data/flutter_assets"
+  cp -a --no-preserve=timestamps "$SHELL_OUT/flutter_assets" "$root/usr/lib/denial/flutter/data/flutter_assets"
   chmod -R u=rwX,go=rX "$root/usr/lib/denial/flutter/data/flutter_assets"
 
   # Settings / Welcome（GPUI）、Polkit agent 与插件管理器命令：denial-apps 中
@@ -243,7 +246,7 @@ stage_denial() {
 
   # 插件构建套件：设备端编译第三方插件所需的 Flutter SDK 与引擎编译器
   if [ -d "$WORK/apps/plugin-build-kit" ]; then
-    cp -a "$WORK/apps/plugin-build-kit" "$root/usr/lib/denial/plugin-build-kit"
+    cp -a --no-preserve=timestamps "$WORK/apps/plugin-build-kit" "$root/usr/lib/denial/plugin-build-kit"
     chmod -R u=rwX,go=rX "$root/usr/lib/denial/plugin-build-kit"
     install -Dm644 "$WORK/apps/plugin-build-kit/runtime/.denial-ui-source.json" \
       "$root/usr/lib/denial/flutter/.denial-ui-source.json"
