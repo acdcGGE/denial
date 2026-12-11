@@ -165,7 +165,7 @@ EOF
   local stub=$FLUTTER/engine/src/flutter/loong64/third_party_stubs/swiftshader
   if [ -d "$stub" ]; then
     rm -rf "$tp/swiftshader"
-    cp -a "$stub" "$tp/swiftshader"
+    cp -a --no-preserve=timestamps "$stub" "$tp/swiftshader"
   fi
 
   # icudtl.dat 由 Flutter 的 icu 镜像提供（体积小，随 loom64 目录一起分发）
@@ -382,13 +382,13 @@ stage_bundle() {
     src=$(cd "$bundle" && pwd -P)
     dst=$(cd "$WORK" && pwd -P)
     if [ "$src" != "$dst" ]; then
-      cp -a "$bundle/." "$WORK/"
+      cp -a --no-preserve=timestamps "$bundle/." "$WORK/"
     fi
   elif [ -f "$bundle" ]; then
     case "$bundle" in
-      *.tar.zst|*.tzst) tar -I zstd -xf "$bundle" -C "$WORK" ;;
-      *.tar.gz|*.tgz) tar -xzf "$bundle" -C "$WORK" ;;
-      *.tar) tar -xf "$bundle" -C "$WORK" ;;
+      *.tar.zst|*.tzst) tar -I zstd --touch -xf "$bundle" -C "$WORK" ;;
+      *.tar.gz|*.tgz) tar --touch -xzf "$bundle" -C "$WORK" ;;
+      *.tar) tar --touch -xf "$bundle" -C "$WORK" ;;
       *) die "无法识别的引擎包格式: $bundle（支持目录、.tar、.tar.gz、.tar.zst）" ;;
     esac
   else
@@ -503,11 +503,11 @@ ensure_icu80() {
   [ -x "$cl" ] || die "缺少 clang: $cl"
   rm -rf "$ICU80"
   mkdir -p "$ICU80"
-  cp -a "$src" "$ICU80/host"
+  cp -a --no-preserve=timestamps "$src" "$ICU80/host"
   ( cd "$ICU80/host" && ./configure --enable-static --disable-shared \
       --disable-samples --disable-tests --disable-extras > configure.log 2>&1 && \
     make -j"$JOBS" > build.log 2>&1 ) || die "ICU 80 host 构建失败: $ICU80/host/build.log"
-  cp -a "$src" "$ICU80/target"
+  cp -a --no-preserve=timestamps "$src" "$ICU80/target"
   ( cd "$ICU80/target" && ./configure --host=loongarch64-linux-gnu \
       CC="$cl --target=loongarch64-linux-gnu --sysroot=$SYSROOT -fPIC" \
       CXX="$cl++ --target=loongarch64-linux-gnu --sysroot=$SYSROOT -fPIC" \
@@ -556,7 +556,7 @@ stage_tool() {
 
   # 引擎自建 dart-sdk 缺少 dartdev（pub），用官方 dart 处理 pub，其余交给 dartvm
   mkdir -p "$HOST_OUT/dart-sdk/bin/resources"
-  cp -a "$dartsdk/bin/resources/devtools" "$HOST_OUT/dart-sdk/bin/resources/" 2>/dev/null || true
+  cp -a --no-preserve=timestamps "$dartsdk/bin/resources/devtools" "$HOST_OUT/dart-sdk/bin/resources/" 2>/dev/null || true
   cat > "$HOST_OUT/dart-sdk/bin/dart" <<EOF
 #!/bin/bash
 case "\$1" in
@@ -567,6 +567,12 @@ EOF
   chmod +x "$HOST_OUT/dart-sdk/bin/dart"
 
   cd "$FLUTTER"
+  # Some filesystems reject utimensat on files restored from an archive. These
+  # timestamps are only cache freshness hints, so make the touch calls best-effort.
+  sed -i \
+    -e 's#touch "$FLUTTER_ROOT/bin/cache/.dartignore"#touch "$FLUTTER_ROOT/bin/cache/.dartignore" 2>/dev/null || true#' \
+    -e 's#touch "$FLUTTER_TOOLS_DIR/pubspec.lock" >&2#touch "$FLUTTER_TOOLS_DIR/pubspec.lock" >/dev/null 2>\&1 || true#' \
+    bin/internal/shared.sh
   ensure_flutter_version
   mkdir -p bin/cache
   rm -f bin/cache/flutter.version.json
@@ -667,9 +673,9 @@ stage_kit() {
 
   # 交叉构建出的 bin/dart 启动器不可用（undefined symbol: main），设备端
   # 用 dartvm + 包装脚本代替；只保留运行插件构建所需的文件。
-  rm -rf "$DART_SDK_OUT"
+  [ ! -e "$DART_SDK_OUT" ] || mv -- "$DART_SDK_OUT" "$DART_SDK_OUT.old.$$"
   mkdir -p "$DART_SDK_OUT/bin/snapshots"
-  cp -a "$t/dart-sdk/lib" "$DART_SDK_OUT/lib"
+  cp -a --no-preserve=timestamps "$t/dart-sdk/lib" "$DART_SDK_OUT/lib"
   install -m755 "$t/dart-sdk/bin/dartvm" "$DART_SDK_OUT/bin/dartvm"
   install -m755 "$t/dart-sdk/bin/dartaotruntime" "$DART_SDK_OUT/bin/dartaotruntime"
   install -m755 "$t/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot" \
@@ -692,7 +698,7 @@ exec "$root/bin/dartvm" "$@"
 SH
   chmod 755 "$DART_SDK_OUT/bin/dart"
 
-  rm -rf "$KIT_OUT"
+  [ ! -e "$KIT_OUT" ] || mv -- "$KIT_OUT" "$KIT_OUT.old.$$"
   python3 "$DENIAL_ROOT/contrib/loong64/prepare-plugin-kit" \
     --denial-root "$DENIAL_ROOT" \
     --flutter-root "$FLUTTER" \
@@ -706,13 +712,13 @@ SH
 stage_payload() {
   log "组装 payload"
   local rel=$RUST_TARGET_DIR/$TARGET_TRIPLE/release
-  rm -rf "$PAYLOAD"
+  [ ! -e "$PAYLOAD" ] || mv -- "$PAYLOAD" "$PAYLOAD.old.$$"
   mkdir -p "$PAYLOAD/bin" "$PAYLOAD/bundle/lib" "$PAYLOAD/bundle/data/flutter_assets"
   install -m755 "$rel/deniald" "$rel/denialctl" "$rel/denial-portal" "$PAYLOAD/bin/"
   install -m755 "$TARGET_OUT/libflutter_engine.so" "$PAYLOAD/bundle/lib/"
   [ -f "$SHELL_OUT/lib/libapp.so" ] && install -m755 "$SHELL_OUT/lib/libapp.so" "$PAYLOAD/bundle/lib/"
   install -m644 "$ENGINE_SRC/flutter/third_party/icu/flutter/icudtl.dat" "$PAYLOAD/bundle/data/"
-  cp -a "$SHELL_OUT/flutter_assets/." "$PAYLOAD/bundle/data/flutter_assets/"
+  cp -a --no-preserve=timestamps "$SHELL_OUT/flutter_assets/." "$PAYLOAD/bundle/data/flutter_assets/"
   install -m644 "$DENIAL_ROOT/packaging/arch/outputs.conf" "$PAYLOAD/outputs.conf"
   [ -x "$TARGET_OUT/dartaotruntime" ] && \
     install -m755 "$TARGET_OUT/dartaotruntime" "$PAYLOAD/bin/"
@@ -745,13 +751,13 @@ stage_payload() {
   # 插件构建套件与设备端 Dart SDK（apply 时由插件管理器使用）
   if [ -d "$KIT_OUT" ]; then
     install -d "$PAYLOAD/lib/denial"
-    cp -a "$KIT_OUT" "$PAYLOAD/lib/denial/plugin-build-kit"
+    cp -a --no-preserve=timestamps "$KIT_OUT" "$PAYLOAD/lib/denial/plugin-build-kit"
     chmod -R u=rwX,go=rX "$PAYLOAD/lib/denial/plugin-build-kit"
     install -Dm644 "$KIT_OUT/runtime/.denial-ui-source.json" \
       "$PAYLOAD/lib/denial/flutter/.denial-ui-source.json"
   fi
   if [ -d "$DART_SDK_OUT" ]; then
-    cp -a "$DART_SDK_OUT" "$PAYLOAD/lib/denial/flutter/dart-sdk"
+    cp -a --no-preserve=timestamps "$DART_SDK_OUT" "$PAYLOAD/lib/denial/flutter/dart-sdk"
     chmod -R u=rwX,go=rX "$PAYLOAD/lib/denial/flutter/dart-sdk"
     ln -sfn ../lib/denial/flutter/dart-sdk/bin/dart "$PAYLOAD/bin/dart"
   fi
