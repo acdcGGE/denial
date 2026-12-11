@@ -427,8 +427,10 @@ validate_source_lock() {
       and (.skia.upstream_revision | test("^[0-9a-f]{40}$"))
       and (.skia.repository != "https://skia.googlesource.com/skia.git"
            or .skia.upstream_revision == .skia.revision)
-      and .depot_tools.repository ==
-        "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
+      and (.depot_tools.repository ==
+           "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
+           or .depot_tools.repository ==
+           "https://gitee.com/mirrors_chromium_googlesource/depot_tools.git")
       and (.depot_tools.revision | test("^[0-9a-f]{40}$"))
     ' "$SOURCE_LOCK" >/dev/null \
       || fail "invalid source lock: $SOURCE_LOCK"

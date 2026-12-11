@@ -14,7 +14,7 @@
     "upstream_revision": "8df24be66531469e576a806749a0202ae26b8d08"
   },
   "depot_tools": {
-    "repository": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
-    "revision": "580b4ff3f5cd0dcaa2eacda28cefe0f45320e8f7"
+    "repository": "https://gitee.com/mirrors_chromium_googlesource/depot_tools.git",
+    "revision": "63e5d2d68fbc3f3af2d32dc7fa86d16cf6cc3fc9"
   }
 }
