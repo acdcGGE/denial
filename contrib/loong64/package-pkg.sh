@@ -63,7 +63,7 @@ finish_package() { # $1=root $2=pkgname $3=pkgver $4=pkgdesc $5=extra_pkginfo
 stage_engine() {
   log "打包 denial-flutter-engine"
   local root=$WORK/pkg/denial-flutter-engine
-  [ ! -e "$root" ] || mv -- "$root" "$root.old.$$"
+  [ ! -e "$root" ] || mv -- "$root" "$root.old.$(date +%s%N).$$"
   mkdir -p "$root"
   install -Dm755 "$ENGINE_OUT/libflutter_engine.so" \
     "$root/usr/lib/denial/flutter/lib/libflutter_engine.so"
@@ -181,7 +181,7 @@ depend = libwebp"
 stage_denial() {
   log "打包 $PKGNAME"
   local root=$WORK/pkg/$PKGNAME
-  [ ! -e "$root" ] || mv -- "$root" "$root.old.$$"
+  [ ! -e "$root" ] || mv -- "$root" "$root.old.$(date +%s%N).$$"
   mkdir -p "$root"
   install -Dm755 "$RUST_REL/deniald"   "$root/usr/bin/deniald"
   install -Dm755 "$RUST_REL/denialctl" "$root/usr/bin/denialctl"
