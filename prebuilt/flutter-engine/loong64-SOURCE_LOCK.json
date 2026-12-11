@@ -3,15 +3,14 @@
   "flutter": {
     "repository": "https://github.com/acdcGGE/denial-flutter.git",
     "branch": "loong64-cross-build",
-    "revision": "59efb2fc65b417d315ed6a85d8e41dd8af2205d9",
-    "upstream_revision": "43820dd6744d93065e49d8f96b954186a7173bab",
-    "engine_revision": "1d76c81bb8795a6ae93ab0de20f6beae4e05c724",
-    "content_hash": "17c17ecff0c289efdf6d8df7816fd4d182f45944"
+    "revision": "1d27c4b08abe44c94694e49e3edb9b0b393780d9",
+    "upstream_revision": "9ce0c93a1acd6f7faae154837b3a5be8c63a73e1",
+    "engine_revision": "9ce0c93a1acd6f7faae154837b3a5be8c63a73e1",
+    "content_hash": "cfee4a3e4d26710e3ead11f5ca62bca2e9783f80"
   },
   "skia": {
-    "repository": "https://github.com/denialwm/skia.git",
-    "branch": "denial/3.47.5-r1",
-    "revision": "5b495e3e15a59ee76af882d83316d351654c1e88",
+    "repository": "https://skia.googlesource.com/skia.git",
+    "revision": "8df24be66531469e576a806749a0202ae26b8d08",
     "upstream_revision": "8df24be66531469e576a806749a0202ae26b8d08"
   },
   "depot_tools": {

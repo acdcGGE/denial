@@ -420,10 +420,13 @@ validate_source_lock() {
       and (.flutter.upstream_revision | test("^[0-9a-f]{40}$"))
       and (.flutter.engine_revision | test("^[0-9a-f]{40}$"))
       and (.flutter.content_hash | test("^[0-9a-f]{40}$"))
-      and .skia.repository == "https://github.com/denialwm/skia.git"
-      and .skia.branch == "denial/3.47.5-r1"
+      and (.skia.repository == "https://github.com/denialwm/skia.git"
+           or .skia.repository == "https://skia.googlesource.com/skia.git")
+      and (.skia.branch == "denial/3.47.5-r1" or .skia.branch == null)
       and (.skia.revision | test("^[0-9a-f]{40}$"))
       and (.skia.upstream_revision | test("^[0-9a-f]{40}$"))
+      and (.skia.repository != "https://skia.googlesource.com/skia.git"
+           or .skia.upstream_revision == .skia.revision)
       and .depot_tools.repository ==
         "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
       and (.depot_tools.revision | test("^[0-9a-f]{40}$"))
