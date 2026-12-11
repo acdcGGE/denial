@@ -74,6 +74,14 @@ impl FlutterRuntime {
         // a lock request cannot be followed by one last unredacted read.
         self.clipboard
             .set_locked(self.authentication.security_gate_locked());
+        if message.channel == crate::wayland_frontend::SHELL_DROP_REPLY_CHANNEL {
+            match serde_json::from_slice(&message.data) {
+                Ok(reply) => self.shell_drop_reply = Some(reply),
+                Err(error) => warn!(%error, "ignored a malformed shell drop reply"),
+            }
+            self.host().respond(&mut message, &[])?;
+            return Ok(());
+        }
         if message.channel == crate::input_deck::CONTROL_CHANNEL {
             crate::input_deck::enqueue(&mut self.input_deck_commands, &message.data);
             self.host().respond(&mut message, &[])?;
@@ -149,7 +157,7 @@ impl FlutterRuntime {
             // Authentication responses can contain credentials. The
             // controller has moved them into its scrub-on-drop buffer, so
             // erase the engine-owned copy before releasing this message.
-            message.data.fill(0);
+            crate::authentication::erase_bytes(&mut message.data);
             if let Err(error) = result {
                 warn!(%error, "rejected Denial authentication request from Flutter");
             }

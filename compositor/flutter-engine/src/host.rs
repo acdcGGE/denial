@@ -63,6 +63,12 @@ pub enum EngineEvent {
     PlatformTask(ScheduledTask),
     Vsync(isize),
     PlatformMessage(PlatformMessage),
+    /// The framework's answer to a key event sent with
+    /// [`EngineHost::send_key_event`]: whether a widget handled it. Replies
+    /// come in the order the events were sent.
+    KeyEventReply {
+        handled: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +436,12 @@ struct CallbackState {
         sys::VoidCallback,
         *mut c_void,
     ) -> sys::FlutterEngineResult,
+    send_platform_message_response: unsafe extern "C" fn(
+        sys::FlutterEngine,
+        *const sys::FlutterPlatformMessageResponseHandle,
+        *const u8,
+        usize,
+    ) -> sys::FlutterEngineResult,
     raster_sentinel_pending: AtomicBool,
     render_shutdown: RenderShutdownBarrier,
     /// The engine renders with Vulkan: backing stores are Vulkan stores.
@@ -693,6 +705,10 @@ impl EngineHost {
                 .proc_table()
                 .PostRenderThreadTask
                 .expect("validated Flutter proc table"),
+            send_platform_message_response: library
+                .proc_table()
+                .SendPlatformMessageResponse
+                .expect("validated Flutter proc table"),
             raster_sentinel_pending: AtomicBool::new(false),
             render_shutdown: RenderShutdownBarrier::default(),
         });
@@ -893,6 +909,25 @@ impl EngineHost {
 
     pub fn run_scheduled_task(&self, task: ScheduledTask) -> Result<(), EngineError> {
         self.engine().run_task(&task.as_flutter_task())
+    }
+
+    /// Sends a raw key event on `channel` (`flutter/keyevent`); the
+    /// framework's answer arrives as [`EngineEvent::KeyEventReply`].
+    pub fn send_key_event(&self, channel: &CStr, data: &[u8]) -> Result<(), EngineError> {
+        let state = self.state.as_deref().expect("Flutter engine is shut down");
+        let callback_state = (&*state._callback_state as *const CallbackState)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: the callback state lives until the engine is shut down, as
+        // for every other trampoline.
+        unsafe {
+            self.engine().send_platform_message_with_reply(
+                channel,
+                data,
+                key_event_reply,
+                callback_state,
+            )
+        }
     }
 
     pub fn respond(&self, message: &mut PlatformMessage, data: &[u8]) -> Result<(), EngineError> {
@@ -1752,6 +1787,23 @@ unsafe extern "C" fn platform_message(
             .platform_message_budget
             .try_acquire(decoded_size.unwrap_or(0))
         else {
+            if !message.response_handle.is_null() {
+                let engine = state.engine_handle.load(Ordering::Acquire);
+                if engine != 0 {
+                    // SAFETY: Flutter owns this response handle until exactly
+                    // one response is sent, and `engine` is the live engine
+                    // retaining `state`. Sending an empty reply avoids leaking
+                    // the C++ handle and hanging the Dart Future on saturation.
+                    unsafe {
+                        (state.send_platform_message_response)(
+                            engine as sys::FlutterEngine,
+                            message.response_handle,
+                            ptr::null(),
+                            0,
+                        );
+                    }
+                }
+            }
             return;
         };
         let (mut decoded_channel, mut payload) = state.platform_message_budget.acquire_storage();
@@ -1785,6 +1837,27 @@ unsafe extern "C" fn platform_message(
                 _budget: budget,
             }));
     });
+}
+
+unsafe extern "C" fn key_event_reply(data: *const u8, size: usize, user_data: *mut c_void) {
+    dispatch(user_data, (), |state| {
+        let reply = if data.is_null() || size == 0 {
+            &[][..]
+        } else {
+            // SAFETY: Flutter owns the reply bytes for this callback.
+            unsafe { slice::from_raw_parts(data, size) }
+        };
+        state.handler.event(EngineEvent::KeyEventReply {
+            handled: key_event_handled(reply),
+        });
+    });
+}
+
+/// The framework answers a raw key event with the JSON `{"handled":true}` or
+/// `{"handled":false}`, and with nothing when no handler is set.
+fn key_event_handled(reply: &[u8]) -> bool {
+    const HANDLED: &[u8] = br#""handled":true"#;
+    reply.windows(HANDLED.len()).any(|window| window == HANDLED)
 }
 
 unsafe extern "C" fn log_message(

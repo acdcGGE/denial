@@ -12,6 +12,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
+import 'burn_in_shift.dart';
 import 'liquid_pill.dart';
 
 /// The home pill at the bottom of the screen. An upward pull arms recents,
@@ -128,6 +129,12 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<bool>(
+      referenceShellProvider.select((state) => state.quickSettingsVisible),
+      (_, visible) {
+        if (visible) _liquid.settleNow();
+      },
+    );
     final shell = ref.watch(
       referenceShellProvider.select(
         (state) => (
@@ -183,9 +190,11 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                 child: Padding(
                   padding: const EdgeInsets.only(top: 20),
                   child: Center(
-                    child: CompositedTranslation(
-                      translation: _lift,
-                      child: LiquidPill(liquid: _liquid),
+                    child: BurnInShift(
+                      child: CompositedTranslation(
+                        translation: _lift,
+                        child: LiquidPill(liquid: _liquid),
+                      ),
                     ),
                   ),
                 ),

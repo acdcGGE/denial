@@ -32,10 +32,7 @@ impl Session<'_, '_> {
             warn!(?target_output, "screenshot target output is not powered");
             return Ok(true);
         }
-        let output_swapchains = swapchain
-            .outputs()
-            .ok_or("screenshot selection has no physical output pools")?;
-        let modifier = screenshot_buffer_modifier(scheduler, output_swapchains, target_output)?;
+        let modifier = screenshot_buffer_modifier(scheduler, swapchain.outputs(), target_output)?;
         match manager.begin_selection(allocator, target_output, atlas, modifier) {
             Ok(Some(request_id)) => {
                 if let Err(error) = runtime.send_screenshot_action(
@@ -132,6 +129,12 @@ impl Session<'_, '_> {
         let Some(manager) = manager.as_mut() else {
             return Ok(());
         };
+        // The screenshot reads output buffers, which direct frames leave
+        // unfinished: it waits for composed ones.
+        denial_stagecraft::plane_candidates::block(
+            denial_stagecraft::plane_candidates::Block::Screenshot,
+            manager.waiting_since().is_some(),
+        );
         if manager.waiting_since().is_none() {
             return Ok(());
         }
@@ -155,10 +158,7 @@ impl Session<'_, '_> {
             }
             return Ok(());
         };
-        let output_swapchains = swapchain
-            .outputs()
-            .ok_or("screenshot has no physical output pools")?;
-        let mut sources = screenshot_composite_sources(scheduler, output_swapchains, &atlas)?;
+        let mut sources = screenshot_composite_sources(scheduler, swapchain.outputs(), &atlas)?;
 
         if manager.selection_waiting() {
             match manager.capture_prepared_frame(renderer, runtime, &mut sources) {
@@ -187,7 +187,8 @@ impl Session<'_, '_> {
                 .first()
                 .ok_or("live screenshot atlas has no outputs")?
                 .id;
-            let modifier = screenshot_buffer_modifier(scheduler, output_swapchains, source_output)?;
+            let modifier =
+                screenshot_buffer_modifier(scheduler, swapchain.outputs(), source_output)?;
             match manager.capture_live(renderer, allocator, &atlas, modifier, &mut sources, request)
             {
                 // The pixels are copied: feedback the shell shows now is not in them.

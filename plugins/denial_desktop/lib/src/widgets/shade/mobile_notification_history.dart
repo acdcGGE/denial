@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/controls.dart' show TrimmedEllipsisText;
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/state.dart';
@@ -29,6 +30,7 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
     required this.progress,
     required this.closed,
     this.active = true,
+    this.live,
     super.key,
   });
 
@@ -38,6 +40,11 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
   /// The animation must also reach zero before the next entrance is armed.
   final bool closed;
   final bool active;
+
+  /// True while the notification page is visible or animating. When false,
+  /// the widget avoids watching live notification and media providers.
+  /// Defaults to `active || !closed`.
+  final bool? live;
 
   @override
   ConsumerState<MobileNotificationHistory> createState() =>
@@ -87,8 +94,11 @@ class _MobileNotificationHistoryState
     _observeProgress();
   }
 
+  bool get _isLive => widget.live ?? (widget.active || !widget.closed);
+
   void _observeProgress() {
     if (widget.closed && widget.progress.value <= 0) _armed = true;
+    if (!_isLive) return;
     if (_armed && widget.progress.value > 0) {
       _armed = false;
       if (_reducedMotion) {
@@ -137,6 +147,9 @@ class _MobileNotificationHistoryState
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLive) {
+      return const SizedBox.shrink();
+    }
     final state = ref.watch(desktopNotificationsProvider);
     final cachedGlass =
         context.shellTheme.effectivePanelOpacity < 1 &&
@@ -558,10 +571,9 @@ class _HistoryGroupHeader extends StatelessWidget {
           Row(
             children: [
               Expanded(
-                child: Text(
+                child: TrimmedEllipsisText(
                   l10n.notificationGroupHeader(appName, group.members.length),
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                   style: ShellText.base.copyWith(
                     color: context.shellColors.textSecondary,
                     fontSize: MobileNotificationMetrics.groupHeaderFontSize,

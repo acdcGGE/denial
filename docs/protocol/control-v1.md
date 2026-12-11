@@ -257,6 +257,7 @@ for mutations, after the native live update and persistent commit succeed.
 | `settings.keyboard.apply` | revision plus a `keyboard` object | Compile/install XKB state and commit it atomically |
 | `settings.input.get` | none | Input-device availability/preferences and read-only `input_deck` touch-output discovery |
 | `settings.touchpad.apply` | revision plus a `touchpad` object | Apply touchpad preferences and commit them |
+| `settings.plugins.get` | none | The running plugins' settings pages |
 | `settings.shortcuts.get` | none | Bindings, supported actions/inputs, and revision |
 | `settings.shortcuts.validate` | `shortcut` and optional `existing_shortcut` | Canonical validation result without mutation |
 | `settings.shortcuts.add` | revision and `shortcut` | Add and commit a binding |
@@ -327,6 +328,25 @@ external gamma-control ramp, and therefore does not modify pixels in Denial's
 capture buffers. A read returns `supported: false` when the active CRTC has no
 usable `GAMMA_LUT`; a set then returns `unavailable`. The setting is runtime
 state and Denial restores the inherited CRTC gamma blob during shutdown.
+
+## Refresh hold
+
+A device service can hold the built-in panels at one refresh rate, such as a
+stylus that syncs with the panel only at 120 Hz. Denial switches to that rate
+only where the display switches without a modeset, so the screen never blanks;
+a panel that cannot keeps its rate.
+
+| Method | Parameters | Result or effect |
+| --- | --- | --- |
+| `refresh.hold` | `{"holder":"stylus-link","millihertz":120000}` | Hold the built-in panels at this rate |
+| `refresh.release` | `{"holder":"stylus-link"}` | Drop this holder's hold |
+
+`holder` names the caller (1–64 bytes); holding again replaces its rate. While
+holds exist the newest wins, over the user's rate and over the rate a
+fullscreen client's content asks for. Once none is left, the panel goes back
+to what it showed without them. Holds are runtime state: Denial forgets them
+when it restarts, and a holder that restarts releases before it holds again.
+The result echoes `holder` and `millihertz` (null after a release).
 
 ## Flutter UI lifecycle and recovery
 
@@ -543,6 +563,16 @@ Native `supported_actions` no longer advertises legacy `openApplications`.
 Schema 11 migrates saved uses to `denial_launcher.openApplications`; new default
 bindings use that plugin target. `ui status` advertises the generic bridge as
 `pluginActionsV1` in `capabilities`.
+
+### Plugin settings pages
+
+`settings.plugins.get` returns `{"pages":[{"id","title","rows":[...]}]}`, with
+titles and labels in the shell's language. A row is
+`{id,label,description,kind,initial}`; `kind` is `switch`, `slider` (with `min`,
+`max`, `unit` and an optional `step`), `choice` (with `choices`, an array of
+`{value,label}`) or `text`. The user's value is `plugins.<row id>` in the
+settings document, where the ID is one key, dot included. Without it the value
+is `initial`.
 
 ### Plugin compositions in `ui status`
 

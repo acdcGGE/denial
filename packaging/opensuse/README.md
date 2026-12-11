@@ -15,7 +15,7 @@ Outputs are written below
 
 The two required desktop packages are `denial-flutter-engine` and `denial`.
 `denial-plugin-manager` is an optional third package for plugin development and
-installation; it checks for the compatible Dart SDK in `PATH`. Install a
+installation; it carries the Dart that Denial's engine was built with. Install a
 locally built pair together so Zypper can resolve their exact version lock:
 
 ```sh
@@ -26,8 +26,9 @@ sudo zypper install \
 
 The openSUSE adapter differs from the Fedora adapter only where RPM dependency
 capabilities are distribution-specific: the D-Bus daemon is `dbus-1`,
-Xwayland is `xwayland`, and the CJK fallback-font recommendation is
-`google-noto-sans-cjk-fonts`.
+Xwayland is `xwayland`, the CJK fallback-font recommendation is
+`google-noto-sans-cjk-fonts`, and the color-emoji recommendation is
+`google-noto-coloremoji-fonts`.
 
 This adapter currently produces local RPMs. It is not yet connected to a
 published Zypper repository or the signed GitHub Release lane.

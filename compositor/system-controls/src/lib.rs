@@ -7,7 +7,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(feature = "flutter")]
 pub mod idle_policy;
 
 use std::collections::{HashMap, VecDeque};
@@ -16,7 +15,6 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::fs;
 use std::io;
-#[cfg(feature = "flutter")]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -46,16 +44,33 @@ const MAX_BRIGHTNESS_CONNECTOR_BYTES: usize = 128;
 pub struct AudioStreamState {
     pub id: u32,
     pub name: String,
+    /// The app behind the stream: what the stream says, until the compositor
+    /// finds the window of one of its `processes`.
+    pub app_id: String,
+    /// The stream's process and the processes it descends from.
+    pub processes: Vec<i32>,
+    /// The `AudioDeviceState::id` the stream plays on or records from.
+    pub device: u32,
     pub level_percent: u8,
     pub muted: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioDeviceState {
+    pub id: u32,
     pub name: String,
     pub description: String,
     pub active: bool,
     pub available: bool,
+}
+
+/// The microphones, the level of the one in use, and what records from them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioInputState {
+    pub level_percent: u8,
+    pub muted: bool,
+    pub devices: Vec<AudioDeviceState>,
+    pub streams: Vec<AudioStreamState>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,9 +89,12 @@ pub enum SystemControlEvent {
     },
     AudioStreams(Vec<AudioStreamState>),
     AudioDevices(Vec<AudioDeviceState>),
+    AudioInputs(AudioInputState),
     BrightnessLevel {
         monitor_id: i64,
         level: f64,
+        /// The light around the device moved it, not the user.
+        automatic: bool,
     },
 }
 
@@ -89,6 +107,27 @@ pub enum AudioRequest {
     SetStreamLevel { stream_id: u32, level: f64 },
     RequestDevices,
     SetDevice { name: String },
+    RequestInputs,
+    Change(AudioChange),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioTarget {
+    /// The output in use.
+    Output,
+    /// One app's sound.
+    Stream(u32),
+    /// The microphone in use.
+    Input,
+}
+
+/// A change that keeps its place among others: none of them replaces another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AudioChange {
+    Mute { target: AudioTarget, muted: bool },
+    StreamDevice { stream_id: u32, name: String },
+    InputDevice { name: String },
+    InputLevel { percent: u8 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +148,16 @@ impl fmt::Display for AudioRequestDecodeError {
 }
 
 impl Error for AudioRequestDecodeError {}
+
+fn decode_audio_device_name(packet: &[u8], name: &[u8]) -> Result<String, AudioRequestDecodeError> {
+    std::str::from_utf8(name)
+        .ok()
+        .filter(|name| {
+            !name.is_empty() && name.len() <= MAX_AUDIO_DEVICE_NAME_BYTES && !name.contains('\0')
+        })
+        .map(str::to_owned)
+        .ok_or(AudioRequestDecodeError::InvalidSize(packet.len()))
+}
 
 pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestDecodeError> {
     match packet {
@@ -160,7 +209,26 @@ pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestD
         [6, a, b, c, d] => Ok(AudioRequest::SetCallVolume(u32::from_le_bytes([
             *a, *b, *c, *d,
         ]))),
-        [command, ..] if matches!(*command, 0..=6) || packet.is_empty() => {
+        [7, target @ 0..=2, muted, a, b, c, d] => Ok(AudioRequest::Change(AudioChange::Mute {
+            target: match target {
+                0 => AudioTarget::Output,
+                1 => AudioTarget::Stream(u32::from_le_bytes([*a, *b, *c, *d])),
+                _ => AudioTarget::Input,
+            },
+            muted: *muted != 0,
+        })),
+        [8, a, b, c, d, name @ ..] => Ok(AudioRequest::Change(AudioChange::StreamDevice {
+            stream_id: u32::from_le_bytes([*a, *b, *c, *d]),
+            name: decode_audio_device_name(packet, name)?,
+        })),
+        [9] => Ok(AudioRequest::RequestInputs),
+        [10, name @ ..] => Ok(AudioRequest::Change(AudioChange::InputDevice {
+            name: decode_audio_device_name(packet, name)?,
+        })),
+        [11, percent] => Ok(AudioRequest::Change(AudioChange::InputLevel {
+            percent: (*percent).min(100),
+        })),
+        [command, ..] if matches!(*command, 0..=11) || packet.is_empty() => {
             Err(AudioRequestDecodeError::InvalidSize(packet.len()))
         }
         [command, ..] => Err(AudioRequestDecodeError::UnsupportedCommand(*command)),
@@ -262,7 +330,6 @@ enum AudioCommand {
         request_serial: u32,
     },
     Adjust(f64),
-    #[cfg(feature = "flutter")]
     AdjustCallOnly(bool),
     ToggleMute,
     SetCallVolume(u32),
@@ -275,6 +342,10 @@ enum AudioCommand {
     SetDevice {
         name: String,
     },
+    RequestInputs,
+    /// The audio service reports a change to a microphone or a recording.
+    InputsChanged,
+    Change(AudioChange),
     Stop,
 }
 
@@ -297,6 +368,13 @@ enum BrightnessCommand {
         connector: String,
         toward: BrightnessFade,
     },
+    /// The light around the panel in lux; without it, the panel no longer
+    /// follows the light.
+    Light {
+        connector: String,
+        monitor_id: i64,
+        lux: Option<f64>,
+    },
     Stop,
 }
 
@@ -310,7 +388,6 @@ pub enum BrightnessFade {
     Restore { duration: Duration },
 }
 
-#[cfg(feature = "flutter")]
 enum SessionCommand {
     SetSuspendMode(crate::idle_policy::SuspendMode),
     Power {
@@ -320,7 +397,6 @@ enum SessionCommand {
     Stop,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SleepTransition {
     Preparing,
@@ -329,7 +405,6 @@ pub enum SleepTransition {
     ShuttingDown,
 }
 
-#[cfg(feature = "flutter")]
 struct SleepMonitorShared {
     transitions: Mutex<VecDeque<SleepTransition>>,
     transitions_pending: AtomicBool,
@@ -340,7 +415,6 @@ struct SleepMonitorShared {
     stop_wake: denial_platform::wakeup::Wakeup,
 }
 
-#[cfg(feature = "flutter")]
 impl SleepMonitorShared {
     fn new() -> io::Result<Self> {
         Ok(Self {
@@ -476,26 +550,19 @@ impl SystemControlEventSender {
 pub struct SystemControls {
     audio_commands: SyncSender<AudioCommand>,
     brightness_commands: SyncSender<BrightnessCommand>,
-    #[cfg(feature = "flutter")]
-    session_commands: SyncSender<SessionCommand>,
-    #[cfg(feature = "flutter")]
+    session_commands: async_channel::Sender<SessionCommand>,
     suspend_mode: Mutex<Option<crate::idle_policy::SuspendMode>>,
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     events: Receiver<SystemControlEvent>,
     events_pending: Arc<AtomicBool>,
     audio_worker: Option<JoinHandle<()>>,
     brightness_worker: Option<JoinHandle<()>>,
-    #[cfg(feature = "flutter")]
-    session_worker: Option<JoinHandle<()>>,
-    #[cfg(feature = "flutter")]
+    session_worker: Option<denial_platform::services::Task<()>>,
     sleep_monitor: Arc<SleepMonitorShared>,
-    #[cfg(feature = "flutter")]
-    sleep_monitor_worker: Option<JoinHandle<()>>,
+    sleep_monitor_worker: Option<denial_platform::services::Task<()>>,
 }
 
 impl SystemControls {
     pub fn new() -> io::Result<Self> {
-        #[cfg(feature = "flutter")]
         let sleep_monitor = Arc::new(SleepMonitorShared::new()?);
         let (events_tx, events) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let events_pending = Arc::new(AtomicBool::new(false));
@@ -525,15 +592,9 @@ impl SystemControls {
             }
         };
 
-        #[cfg(feature = "flutter")]
-        let (session_commands, session_rx) = mpsc::sync_channel(4);
-        #[cfg(feature = "flutter")]
-        let session_worker = match thread::Builder::new()
-            .name("denial-session-power".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("session power");
-                run_session_worker(session_rx);
-            }) {
+        let (session_commands, session_rx) = async_channel::bounded(4);
+        let session_worker = match denial_platform::services::spawn(run_session_worker(session_rx))
+        {
             Ok(worker) => worker,
             Err(error) => {
                 let _ = audio_commands.send(AudioCommand::Stop);
@@ -544,23 +605,18 @@ impl SystemControls {
             }
         };
 
-        #[cfg(feature = "flutter")]
         let sleep_monitor_worker = {
             let monitor = Arc::clone(&sleep_monitor);
-            match thread::Builder::new()
-                .name("denial-sleep-monitor".into())
-                .spawn(move || {
-                    denial_platform::cpu_scheduling::normalize_current_worker("sleep monitor");
-                    run_sleep_monitor(monitor);
-                }) {
+            match denial_platform::services::spawn(run_sleep_monitor(monitor)) {
                 Ok(worker) => worker,
                 Err(error) => {
                     let _ = audio_commands.send(AudioCommand::Stop);
                     let _ = brightness_commands.send(BrightnessCommand::Stop);
-                    let _ = session_commands.send(SessionCommand::Stop);
+                    let _ = session_commands.try_send(SessionCommand::Stop);
+                    session_commands.close();
                     let _ = audio_worker.join();
                     let _ = brightness_worker.join();
-                    let _ = session_worker.join();
+                    async_io::block_on(session_worker.cancel());
                     return Err(error);
                 }
             }
@@ -569,19 +625,14 @@ impl SystemControls {
         Ok(Self {
             audio_commands,
             brightness_commands,
-            #[cfg(feature = "flutter")]
             session_commands,
-            #[cfg(feature = "flutter")]
             suspend_mode: Mutex::new(None),
             events,
             events_pending,
             audio_worker: Some(audio_worker),
             brightness_worker: Some(brightness_worker),
-            #[cfg(feature = "flutter")]
             session_worker: Some(session_worker),
-            #[cfg(feature = "flutter")]
             sleep_monitor,
-            #[cfg(feature = "flutter")]
             sleep_monitor_worker: Some(sleep_monitor_worker),
         })
     }
@@ -594,7 +645,6 @@ impl SystemControls {
         self.adjust_audio(-CONTROL_STEP);
     }
 
-    #[cfg(feature = "flutter")]
     pub fn adjust_locked_call(&self, up: bool) {
         let _ = self
             .audio_commands
@@ -622,6 +672,8 @@ impl SystemControls {
             }
             AudioRequest::RequestDevices => AudioCommand::RequestDevices,
             AudioRequest::SetDevice { name } => AudioCommand::SetDevice { name },
+            AudioRequest::RequestInputs => AudioCommand::RequestInputs,
+            AudioRequest::Change(change) => AudioCommand::Change(change),
         };
         self.audio_commands.try_send(command).is_ok()
     }
@@ -649,7 +701,6 @@ impl SystemControls {
     }
 
     /// Puts the system to sleep after inactivity, as the idle policy says.
-    #[cfg(feature = "flutter")]
     pub fn sleep(&self, sleep: crate::idle_policy::IdleSleep) -> bool {
         self.session_commands
             .try_send(SessionCommand::Power {
@@ -659,7 +710,6 @@ impl SystemControls {
             .is_ok()
     }
 
-    #[cfg(feature = "flutter")]
     pub fn power_button_action(
         &self,
         action: crate::idle_policy::PowerButtonAction,
@@ -674,7 +724,6 @@ impl SystemControls {
                 .is_ok()
     }
 
-    #[cfg(feature = "flutter")]
     pub fn set_suspend_mode(&self, mode: crate::idle_policy::SuspendMode) -> bool {
         let Ok(mut current) = self.suspend_mode.lock() else {
             return false;
@@ -693,18 +742,15 @@ impl SystemControls {
         true
     }
 
-    #[cfg(feature = "flutter")]
     pub fn take_sleep_transition(&self) -> Option<SleepTransition> {
         self.sleep_monitor.take_transition()
     }
 
-    #[cfg(feature = "flutter")]
     pub fn release_sleep_delay(&self) -> bool {
         self.sleep_monitor.release_delay_inhibitor()
     }
 
     /// Lets a poweroff or reboot go on once the session's apps have quit.
-    #[cfg(feature = "flutter")]
     pub fn release_shutdown_delay(&self) -> bool {
         self.sleep_monitor.release_shutdown_delay_inhibitor()
     }
@@ -721,11 +767,20 @@ impl SystemControls {
         self.adjust_brightness(connector, monitor_id, -CONTROL_STEP);
     }
 
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     pub fn fade_brightness(&self, connector: String, toward: BrightnessFade) {
         let _ = self
             .brightness_commands
             .try_send(BrightnessCommand::Fade { connector, toward });
+    }
+
+    /// Sets the panel to the brightness `lux` around it asks for, or stops
+    /// following the light.
+    pub fn follow_light(&self, connector: String, monitor_id: i64, lux: Option<f64>) {
+        let _ = self.brightness_commands.try_send(BrightnessCommand::Light {
+            connector,
+            monitor_id,
+            lux,
+        });
     }
 
     fn adjust_brightness(&self, connector: String, monitor_id: i64, delta: f64) {
@@ -738,12 +793,10 @@ impl SystemControls {
             });
     }
 
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     pub fn take_event_signal(&self) -> bool {
         self.events_pending.swap(false, Ordering::AcqRel)
     }
 
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     pub fn try_event(&self) -> Option<SystemControlEvent> {
         self.events.try_recv().ok()
     }
@@ -751,12 +804,11 @@ impl SystemControls {
 
 impl Drop for SystemControls {
     fn drop(&mut self) {
-        #[cfg(feature = "flutter")]
         self.sleep_monitor.request_stop();
         let _ = self.audio_commands.send(AudioCommand::Stop);
         let _ = self.brightness_commands.send(BrightnessCommand::Stop);
-        #[cfg(feature = "flutter")]
-        let _ = self.session_commands.send(SessionCommand::Stop);
+        let _ = self.session_commands.try_send(SessionCommand::Stop);
+        self.session_commands.close();
         if self
             .audio_worker
             .take()
@@ -771,22 +823,11 @@ impl Drop for SystemControls {
         {
             warn!("native brightness worker panicked during shutdown");
         }
-        #[cfg(feature = "flutter")]
-        {
-            if self
-                .session_worker
-                .take()
-                .is_some_and(|worker| worker.join().is_err())
-            {
-                warn!("native session power worker panicked during shutdown");
-            }
-            if self
-                .sleep_monitor_worker
-                .take()
-                .is_some_and(|worker| worker.join().is_err())
-            {
-                warn!("native sleep monitor worker panicked during shutdown");
-            }
+        if let Some(worker) = self.session_worker.take() {
+            async_io::block_on(worker);
+        }
+        if let Some(worker) = self.sleep_monitor_worker.take() {
+            async_io::block_on(worker.cancel());
         }
     }
 }
@@ -797,16 +838,50 @@ mod audio;
 mod brightness;
 #[path = "system_controls/call_volume.rs"]
 mod call_volume;
-#[cfg(feature = "flutter")]
 #[path = "system_controls/session.rs"]
 mod session;
 
 use audio::run_audio_worker;
+pub use brightness::read_backlight_raw;
 use brightness::run_brightness_worker;
-#[cfg(feature = "flutter")]
 use session::{run_session_worker, run_sleep_monitor};
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
+mod audio_request_tests {
+    use super::*;
+
+    #[test]
+    fn changes_decode_whole_packets_only() {
+        assert_eq!(
+            decode_audio_request(&[7, 1, 1, 4, 0, 0, 0]),
+            Ok(AudioRequest::Change(AudioChange::Mute {
+                target: AudioTarget::Stream(4),
+                muted: true,
+            }))
+        );
+        assert_eq!(
+            decode_audio_request(b"\x08\x04\0\0\0hdmi"),
+            Ok(AudioRequest::Change(AudioChange::StreamDevice {
+                stream_id: 4,
+                name: "hdmi".into(),
+            }))
+        );
+        for packet in [
+            &[7, 3, 1, 4, 0, 0, 0][..],
+            &[7, 1, 1],
+            &[8, 4, 0, 0, 0],
+            &[10],
+            &[11],
+        ] {
+            assert_eq!(
+                decode_audio_request(packet),
+                Err(AudioRequestDecodeError::InvalidSize(packet.len()))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod sleep_readiness_tests {
     use super::*;
 

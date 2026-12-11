@@ -105,6 +105,24 @@ impl WireBridge {
                 );
                 Ok(None)
             }
+            fb::Payload::PluginSettingsPages => {
+                let json = envelope
+                    .payload_as_plugin_settings_pages()
+                    .and_then(|pages| pages.pages_json())
+                    .ok_or(WireError::Payload)?;
+                self.pending_settings_pages =
+                    Some(crate::plugin_actions::settings_pages(json).ok_or(WireError::Payload)?);
+                Ok(None)
+            }
+            fb::Payload::PluginWindowRules => {
+                let json = envelope
+                    .payload_as_plugin_window_rules()
+                    .and_then(|rules| rules.rules_json())
+                    .ok_or(WireError::Payload)?;
+                self.pending_window_rules =
+                    Some(serde_json::from_str(json).map_err(|_| WireError::Payload)?);
+                Ok(None)
+            }
             fb::Payload::ThemeState => {
                 if envelope.request_id() != 0 {
                     return Err(WireError::RequestId);
@@ -842,14 +860,18 @@ fn decode_keyboard_command(command: fb::KeyboardCommand<'_>) -> Result<KeyboardC
             if command.flags() != 0 || command.key().is_some() {
                 return Err(WireError::Payload);
             }
-            validate_required_string(command.text())?;
+            if let Some(text) = command.text()
+                && text.len() > MAX_STRING_BYTES
+            {
+                return Err(WireError::String);
+            }
             validate_required_string(command.replaced())?;
             Ok(KeyboardCommand::Replace {
                 replaced: command
                     .replaced()
                     .expect("validated replaced text")
                     .to_owned(),
-                text: command.text().expect("validated replacement").to_owned(),
+                text: command.text().unwrap_or("").to_owned(),
             })
         }
         fb::KeyboardCommandKind::Key => {
@@ -899,12 +921,45 @@ fn decode_text_prediction_request(
         .zip(ys)
         .map(|(x, y)| (x.is_finite() && y.is_finite()).then_some((x, y)))
         .collect();
+    let swipe = decode_swipe(request)?;
+    if !swipe.is_empty() && characters != 0 {
+        return Err(WireError::Count);
+    }
     Ok(TextPredictionRequest {
         serial: request.serial(),
         word: word.to_owned(),
         touches,
         manual_capital: request.manual_capital(),
+        swipe,
     })
+}
+
+fn decode_swipe(request: fb::TextPredictionRequest<'_>) -> Result<Vec<SwipeSample>, WireError> {
+    let (Some(xs), Some(ys), Some(times)) =
+        (request.swipe_x(), request.swipe_y(), request.swipe_ms())
+    else {
+        return if request.swipe_x().is_none()
+            && request.swipe_y().is_none()
+            && request.swipe_ms().is_none()
+        {
+            Ok(Vec::new())
+        } else {
+            Err(WireError::Count)
+        };
+    };
+    if xs.len() != ys.len() || xs.len() != times.len() || xs.len() > MAX_SWIPE_SAMPLES {
+        return Err(WireError::Count);
+    }
+    let mut samples = Vec::with_capacity(xs.len());
+    let mut last = 0;
+    for ((x, y), ms) in xs.iter().zip(ys.iter()).zip(times.iter()) {
+        if !x.is_finite() || !y.is_finite() || ms < last {
+            return Err(WireError::Geometry);
+        }
+        last = ms;
+        samples.push(SwipeSample { x, y, ms });
+    }
+    Ok(samples)
 }
 
 fn decode_settings_request(

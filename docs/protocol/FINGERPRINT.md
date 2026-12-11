@@ -43,6 +43,14 @@ Enable presentation with a root-owned, non-writable-by-others regular file at
 (508,2338,204,204), connector HBM value 2 for fingerprint illumination and 0
 for normal mode. Global maximum backlight is not a fallback. This board path
 checks the panel identity through `/sys/class/drm/card0-DSI-1/panelName`.
+For OLED panels whose hardware fingerprint HBM command brightens the entire
+display rather than a local window, the profile may also include a sorted
+`dim_layer` array of `[raw_brightness, alpha]` pairs (`alpha` 0..=255): while
+acquiring on a lit screen, Denial reads the panel's current raw backlight code,
+interpolates the table, and draws a translucent black scrim behind the
+fingerprint target for the HBM window so only the sensor circle shines at full
+HBM brightness. HBM comes on with the first dimmed frame and goes off as the
+contact stops.
 
 The hardware profile and illumination backend are the device-specific parts.
 Additional panels need validated profiles/backends; the protocol and fprintd
@@ -54,8 +62,15 @@ Status: the user accepted the Flutter-owned presentation after reboot, with
 physical capture and trusted unlock working. Overlapping sensor preparation and
 display wake subsequently reduced six observed screen-off unlocks to 0.76–0.82 s.
 The user accepted the shared target/home fade; the final build measured about
-0.51 s awake and 0.61–0.67 s for fresh screen-off contacts. The current geometry adapter supports unrotated outputs;
-rotation needs a validated texture transform before enabling it.
+0.51 s awake and 0.61–0.67 s for fresh screen-off contacts.
+
+Rotation: native maps the sensor rectangle through the output's current
+transform into logical coordinates and sends the image's axis matrix with it;
+Flutter turns the native-orientation image with the output, so scanout puts it
+back on the sensor unchanged. The lock screen's sensor mark follows the same
+transform: the credential payload carries the panel's native fractions and the
+sensor output's transform, and the shell maps them. A layout native cannot
+deliver ends the contact as unavailable; it never ends the session.
 
 The presentation image and black guard share one Flutter opacity animation on
 trusted unlock (220 ms, immediate with reduced motion). Local HBM is disabled

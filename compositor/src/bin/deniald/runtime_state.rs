@@ -4,7 +4,6 @@ use super::*;
 use std::collections::HashMap;
 
 /// Requests from the control socket, each waiting for its stage of the loop.
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 pub(super) struct ControlRequests {
     pub(super) output_applies: VecDeque<PendingOutputApply>,
@@ -19,10 +18,39 @@ pub(super) struct ControlRequests {
     pub(super) repaint_outputs: bool,
     /// Apps whose windows are sampled again on the next pass.
     pub(super) repaint_apps: Vec<String>,
+    /// Refresh rates held on the built-in panels, oldest first
+    /// (`refresh.hold`).
+    pub(super) refresh_holds: Vec<RefreshHold>,
+}
+
+/// A rate (mHz) `holder` holds the built-in panels at, for as long as the
+/// process that asked runs.
+#[derive(Debug)]
+pub(super) struct RefreshHold {
+    pub(super) holder: String,
+    pub(super) millihertz: u32,
+    owner: Option<std::os::fd::OwnedFd>,
+}
+
+impl RefreshHold {
+    /// Whether the process that asked still runs: its pidfd turns readable
+    /// when it exits. A hold whose process is unknown stays.
+    pub(super) fn alive(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let Some(owner) = &self.owner else {
+            return true;
+        };
+        let mut poll = libc::pollfd {
+            fd: owner.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, no wait.
+        unsafe { libc::poll(&raw mut poll, 1, 0) == 0 }
+    }
 }
 
 /// Window events on their way to Flutter, and the windows its scene knows.
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 pub(super) struct WindowEventState {
     pub(super) pending: PendingWindowEventQueue,
@@ -39,26 +67,21 @@ pub(super) struct WindowEventState {
 /// libinput devices by sysname, for each kind deniald configures or reads.
 #[derive(Default)]
 pub(super) struct InputDevices {
-    #[cfg(feature = "flutter")]
     pub(super) touchscreens: BTreeMap<String, smithay::reexports::input::Device>,
     pub(super) keyboards: BTreeMap<String, smithay::reexports::input::Device>,
-    #[cfg(feature = "flutter")]
     pub(super) mice: BTreeMap<String, smithay::reexports::input::Device>,
-    #[cfg(feature = "flutter")]
     pub(super) touchpads: BTreeMap<String, smithay::reexports::input::Device>,
 }
 
 impl InputDevices {
     /// Whether a touchpad and a mouse are present; the shell's pointer
     /// settings depend on both.
-    #[cfg(feature = "flutter")]
     pub(super) fn pointer_kinds(&self) -> (bool, bool) {
         (!self.touchpads.is_empty(), !self.mice.is_empty())
     }
 
     pub(super) fn remove(&mut self, sysname: &str) {
         self.keyboards.remove(sysname);
-        #[cfg(feature = "flutter")]
         {
             self.touchscreens.remove(sysname);
             self.mice.remove(sysname);
@@ -69,19 +92,13 @@ impl InputDevices {
 
 #[derive(Default)]
 pub(super) struct RuntimeState {
-    #[cfg(feature = "flutter")]
     pub(super) fingerprint: fingerprint_presentation::Controller,
-    #[cfg(feature = "flutter")]
     pub(super) fingerprint_verifications: fingerprint_verify::Verifications,
-    #[cfg(feature = "flutter")]
     pub(super) user_verifications: user_verify::Verifications,
-    #[cfg(feature = "flutter")]
     pub(super) screen_off_touch: screen_off_touch::Filter,
-    #[cfg(feature = "flutter")]
     pub(super) wifi_power_save: wifi_power_save::WifiPowerSave,
-    #[cfg(feature = "flutter")]
     pub(super) charge_hold: charge_hold::ChargeHold,
-    #[cfg(feature = "flutter")]
+    pub(super) weather: weather::Weather,
     pub(super) lights: lights::Lights,
     pub(super) pending: HashSet<crtc::Handle>,
     pub(super) completed_page_flips: VecDeque<PageFlipCompletion>,
@@ -93,11 +110,8 @@ pub(super) struct RuntimeState {
     pub(super) native_escape_shortcut: NativeEscapeShortcut,
     pub(super) topology_dirty: bool,
     pub(super) output_power_requests: BTreeMap<OutputId, bool>,
-    #[cfg(feature = "flutter")]
     pub(super) kms_reconfigure_requested: bool,
-    #[cfg(feature = "flutter")]
     pub(super) kms_presentation_recovery_requested: bool,
-    #[cfg(feature = "flutter")]
     pub(super) resident_geometry_reconfigure_requested: bool,
     pub(super) device_removed: bool,
     pub(super) wayland: Option<wayland_frontend::WaylandFrontend>,
@@ -109,103 +123,64 @@ pub(super) struct RuntimeState {
     pub(super) gamma_control: Arc<Mutex<gamma_control::GammaController>>,
     pub(super) gamma_reapply_requested: bool,
     pub(super) vblank_events: u64,
-    #[cfg(feature = "flutter")]
     pub(super) flutter_events: Vec<flutter_runtime::RuntimeEvent>,
-    #[cfg(feature = "flutter")]
     pub(super) sampled_buffer_releases:
         Vec<(Option<OwnedFd>, flutter_runtime::SampledBufferHoldBatch)>,
-    #[cfg(feature = "flutter")]
     pub(super) ready_fence_signals: Vec<output_scheduler::ReadyFenceSignal>,
-    #[cfg(feature = "flutter")]
     pub(super) volition_events: Vec<denial_core::volition::Event>,
-    #[cfg(feature = "flutter")]
     pub(super) flutter_channel_closed: bool,
-    #[cfg(feature = "flutter")]
     pub(super) flutter_reload_requested: bool,
-    #[cfg(feature = "flutter")]
-    pub(super) flutter_active: bool,
-    #[cfg(feature = "flutter")]
     pub(super) authentication: Option<Arc<authentication::AuthenticationController>>,
-    #[cfg(feature = "flutter")]
     pub(super) session_lock_applied: bool,
-    #[cfg(feature = "flutter")]
     pub(super) flutter_input: flutter_runtime::InputQueue,
-    #[cfg(feature = "flutter")]
     pub(super) touchpad_gestures: touchpad_gestures::TouchpadGestureRecognizer,
-    #[cfg(feature = "flutter")]
     pub(super) input_deck: input_deck::Controller,
     pub(super) input_devices: InputDevices,
-    #[cfg(feature = "flutter")]
     pub(super) input_device_capabilities_changed: bool,
-    #[cfg(feature = "flutter")]
     pub(super) settings_external_change_pending: bool,
-    #[cfg(feature = "flutter")]
     pub(super) window_events: WindowEventState,
-    #[cfg(feature = "flutter")]
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,
+    /// The running plugins' settings pages.
+    pub(super) plugin_settings_pages: Vec<serde_json::Value>,
     /// The color tuning editor shows again once the restarted shell
     /// publishes its actions.
-    #[cfg(feature = "flutter")]
     pub(super) reopen_color_tuning: bool,
-    #[cfg(feature = "flutter")]
     pub(super) pending_shortcut_launches: VecDeque<native_shortcut::ShortcutTarget>,
-    #[cfg(feature = "flutter")]
     pub(super) pending_screenshot_selection: Option<OutputId>,
-    #[cfg(feature = "flutter")]
     pub(super) replacement_flutter_rehydration_pending: bool,
-    #[cfg(feature = "flutter")]
     pub(super) notification_server: Option<NotificationServer>,
-    #[cfg(feature = "flutter")]
     pub(super) portal_ipc: Option<portal_ipc::PortalIpcPublisher>,
-    #[cfg(feature = "flutter")]
     pub(super) published_theme_snapshot: Option<DesktopThemeSnapshot>,
-    #[cfg(feature = "flutter")]
     pub(super) published_settings_document_revision: Option<u64>,
-    #[cfg(feature = "flutter")]
     pub(super) resolved_theme_accent: DesktopAccentColor,
-    #[cfg(feature = "flutter")]
     pub(super) pending_notification_events: VecDeque<notification_server::NotificationEvent>,
-    /// The call notifications that stand, with the desktop entry each names:
-    /// the calls app's window shows over the lock screen while one does.
-    #[cfg(feature = "flutter")]
-    pub(super) call_notifications: HashMap<u32, String>,
-    #[cfg(feature = "flutter")]
+    /// The call notifications that stand: the calls app's window shows over
+    /// the lock screen while one does.
+    pub(super) call_notifications: HashMap<u32, CallNotification>,
     pub(super) control: ControlRequests,
-    #[cfg(feature = "flutter")]
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
+    pub(super) automatic_brightness: automatic_brightness::AutomaticBrightness,
+    pub(super) call_proximity: call_proximity::CallProximity,
     /// Power plus Volume Down asked for a full-screen screenshot.
-    #[cfg(feature = "flutter")]
     pub(super) screenshot_requested: bool,
     /// The power button was held: the shell opens its power menu.
-    #[cfg(feature = "flutter")]
     pub(super) power_menu_requested: bool,
-    #[cfg(feature = "flutter")]
     pub(super) text_prediction: Option<text_prediction::TextPredictionService>,
-    #[cfg(feature = "flutter")]
     pub(super) pending_text_prediction: Option<wire::TextPrediction>,
-    #[cfg(feature = "flutter")]
     pub(super) lid: lid_switch::LidSwitch,
-    #[cfg(feature = "flutter")]
     pub(super) output_control_dirty: bool,
-    #[cfg(feature = "flutter")]
     pub(super) output_control: Option<output_control::OutputControlPublisher>,
-    #[cfg(feature = "flutter")]
     pub(super) dpms_topology: dpms::DpmsTopologyGuard,
-    #[cfg(feature = "flutter")]
     pub(super) ambient_display: ambient_display::AmbientDisplay,
-    #[cfg(feature = "flutter")]
     pub(super) sleep_transition: sleep_transition::SleepTransitionState,
-    #[cfg(feature = "flutter")]
     pub(super) idle_policy: idle_policy::IdlePolicy,
-    #[cfg(feature = "flutter")]
+    pub(super) last_user_activity: Option<Instant>,
     pub(super) power_button: idle_policy::PowerButton,
-    #[cfg(feature = "flutter")]
     /// KEY_WAKEUP was pressed since the last frame.
     pub(super) wake_key_pressed: bool,
 }
 
-#[cfg(feature = "flutter")]
 impl RuntimeState {
     /// Takes one control-socket request. Shell commands are answered at
     /// once; the rest wait for the loop stage that serves them.
@@ -222,6 +197,24 @@ impl RuntimeState {
             ControlEvent::UiDevelopment(request) => control.ui_development.push_back(request),
             ControlEvent::RepaintOutputs => control.repaint_outputs = true,
             ControlEvent::RepaintApp(app_id) => control.repaint_apps.push(app_id),
+            ControlEvent::RefreshHold {
+                holder,
+                millihertz,
+                owner,
+            } => {
+                control.refresh_holds.retain(|hold| hold.holder != holder);
+                match millihertz {
+                    Some(rate) => {
+                        info!(holder, millihertz = rate, "refresh: hold");
+                        control.refresh_holds.push(RefreshHold {
+                            holder,
+                            millihertz: rate,
+                            owner,
+                        });
+                    }
+                    None => info!(holder, "refresh: hold released"),
+                }
+            }
             ControlEvent::RebuildOutputs => {
                 info!("rebuilding output pools for a display color change");
                 self.kms_reconfigure_requested = true;
@@ -280,7 +273,6 @@ impl RuntimeState {
 
     /// Follows the call notifications in `events`: `call.incoming` while a
     /// call rings, `call` while one goes on.
-    #[cfg(feature = "flutter")]
     pub(super) fn note_call_notifications<'a>(
         &mut self,
         events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
@@ -290,8 +282,13 @@ impl RuntimeState {
                 Some(notification)
                     if matches!(notification.category.as_str(), "call.incoming" | "call") =>
                 {
-                    self.call_notifications
-                        .insert(event.notification_id, notification.desktop_entry.clone());
+                    self.call_notifications.insert(
+                        event.notification_id,
+                        CallNotification {
+                            app: notification.desktop_entry.clone(),
+                            ringing: notification.category == "call.incoming",
+                        },
+                    );
                 }
                 _ => {
                     self.call_notifications.remove(&event.notification_id);
@@ -302,7 +299,6 @@ impl RuntimeState {
 
     /// The calls app whose window shows over the lock screen: the one the
     /// settings name, while the phone is locked and one of its calls stands.
-    #[cfg(feature = "flutter")]
     pub(super) fn over_lock_app(&self) -> Option<String> {
         if !self.secure_session_locked() {
             return None;
@@ -311,8 +307,23 @@ impl RuntimeState {
         let calls_app = frontend.settings.calls_app();
         self.call_notifications
             .values()
-            .any(|entry| entry == calls_app)
+            .any(|call| call.app == calls_app)
             .then(|| calls_app.to_owned())
+    }
+
+    /// Whether a call of the calls app goes on, past its ringing, on a phone.
+    pub(super) fn phone_call_under_way(&self) -> bool {
+        if self.call_notifications.is_empty() {
+            return false;
+        }
+        self.wayland.as_ref().is_some_and(|frontend| {
+            let calls_app = frontend.settings.calls_app();
+            frontend.mobile_shell()
+                && self
+                    .call_notifications
+                    .values()
+                    .any(|call| !call.ringing && call.app == calls_app)
+        })
     }
 
     pub(super) fn queue_shell_action(
@@ -456,10 +467,38 @@ impl RuntimeState {
         }
     }
 
+    const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
+
+    fn output_wake_needed(&self) -> bool {
+        let phone = self.idle_policy.phone_output();
+        if self
+            .output_power_requests
+            .iter()
+            .any(|(output, powered)| !powered && Some(*output) != phone)
+        {
+            return true;
+        }
+        self.wayland.as_ref().is_none_or(|frontend| {
+            frontend.any_output_needs_activity_wake(phone, &self.ambient_display)
+        })
+    }
+
     pub(super) fn note_user_activity(&mut self) {
-        crate::cpu_scheduling::note_interaction();
-        let requests = self.idle_policy.note_activity(Instant::now());
+        let now = Instant::now();
+        let throttled = self
+            .last_user_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::USER_ACTIVITY_THROTTLE);
+        if throttled && !self.output_wake_needed() {
+            return;
+        }
+        let requests = self.idle_policy.note_activity(now);
+        let woke_outputs = !requests.is_empty();
         self.queue_idle_power_requests(requests);
+        if throttled && !woke_outputs {
+            return;
+        }
+        self.last_user_activity = Some(now);
+        crate::cpu_scheduling::note_interaction();
         if let Some(frontend) = self.wayland.as_mut() {
             frontend.note_idle_activity();
         }
@@ -476,7 +515,12 @@ impl RuntimeState {
     }
 }
 
-#[cfg(feature = "flutter")]
+/// A call's notification, and the desktop entry it names.
+pub(super) struct CallNotification {
+    pub(super) app: String,
+    pub(super) ringing: bool,
+}
+
 pub(super) struct PendingShellAction {
     pub(super) action: wire::ShellAction,
     pub(super) monitor_id: Option<i64>,
@@ -495,18 +539,13 @@ impl RuntimeState {
     }
 
     pub(super) fn client_activation_permitted(&self) -> bool {
-        #[cfg(feature = "flutter")]
         {
             !self.secure_session_locked()
-        }
-        #[cfg(not(feature = "flutter"))]
-        {
-            true
         }
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

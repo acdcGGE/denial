@@ -14,6 +14,8 @@
 
 #[path = "cpu_scheduling/capacity.rs"]
 mod capacity;
+#[path = "cpu_scheduling/game.rs"]
+mod game;
 #[path = "cpu_scheduling/gpu_floor.rs"]
 mod gpu_floor;
 #[path = "cpu_scheduling/hints.rs"]
@@ -21,17 +23,16 @@ mod hints;
 #[path = "cpu_scheduling/placement.rs"]
 mod placement;
 
+pub use denial_frame_demand::Clamp;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-#[cfg(feature = "flutter")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "flutter")]
 use denial_flutter_engine::sys;
 use tracing::{debug, info, warn};
 use zbus::blocking::{Connection, Proxy};
@@ -45,17 +46,63 @@ const MAX_REGISTERED_PRIORITY_THREADS: usize = 8;
 /// How long the UI floor outlasts the last wanted frame, so content that
 /// updates at a steady pace below the refresh rate keeps it between frames.
 const UI_FLOOR_HOLD: Duration = Duration::from_millis(250);
-const PRIORITY_GUARD_INTERVAL: Duration = Duration::from_secs(5);
+/// Adaptive scan intervals for `denial-priority-guard`. Clean scans step up to
+/// 60 s steady state; any corrected drift, unsettled thread, or output wake
+/// resets back to 2 s.
+const PRIORITY_GUARD_INTERVALS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 /// Libraries name, place and lower a worker right after creating it, so the
 /// guard checks a thread until it is this old and never again after.
 const THREAD_SETTLE_AGE: Duration = Duration::from_secs(1);
+
+struct OutputsVisibilityState {
+    visible: bool,
+    wake_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PriorityGuardBackoff {
+    step: usize,
+}
+
+impl PriorityGuardBackoff {
+    const fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    const fn interval(self) -> Duration {
+        PRIORITY_GUARD_INTERVALS[self.step]
+    }
+
+    fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    fn record_scan(&mut self, drift_detected: bool) {
+        if drift_detected {
+            self.step = 0;
+        } else if self.step + 1 < PRIORITY_GUARD_INTERVALS.len() {
+            self.step += 1;
+        }
+    }
+}
 
 static INITIALIZE: Once = Once::new();
 
 static PRIORITY_GUARD_START: Once = Once::new();
 /// Whether any output is powered. The guard sleeps while none is, and checks
 /// the threads created meanwhile once one is powered on again.
-static OUTPUTS_VISIBLE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
+static OUTPUTS_VISIBLE: (Mutex<OutputsVisibilityState>, Condvar) = (
+    Mutex::new(OutputsVisibilityState {
+        visible: true,
+        wake_epoch: 0,
+    }),
+    Condvar::new(),
+);
 /// Live threads the guard checked once they were settled.
 static SETTLED_THREADS: Mutex<BTreeSet<libc::pid_t>> = Mutex::new(BTreeSet::new());
 static RTKIT: OnceLock<RtKitClient> = OnceLock::new();
@@ -75,9 +122,7 @@ pub fn initialize_placement() -> Option<String> {
 }
 
 #[cfg(feature = "xwayland")]
-pub fn with_application_affinity<T>(
-    launch: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+pub fn with_application_affinity<T>(launch: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     placement::with_application_affinity(launch)
 }
 
@@ -234,6 +279,55 @@ pub fn focus_changed(pid: Option<libc::pid_t>) {
     hints::focus_changed(pid);
 }
 
+/// The focused fullscreen window, `key`, is a game from now on: Denial
+/// floors the threads of process `pid` itself, or, with `None`, the threads
+/// its client hands over (`game_thread`), whose floors `game_floors` gives.
+pub fn game_started(key: u64, pid: Option<libc::pid_t>) {
+    hints::game_started(key, pid);
+}
+
+/// The game `key` ended: its window lost focus or left fullscreen.
+pub fn game_stopped(key: u64) {
+    hints::game_stopped(key);
+}
+
+/// The client of game `key` handed over a cycle counter of its thread
+/// `tid`, or, with `None`, took the thread back.
+pub fn game_thread(key: u64, tid: u32, counter: Option<std::os::fd::OwnedFd>) {
+    hints::game_thread(key, tid, counter);
+}
+
+/// Game `key` showed a frame at `at`, on an output that refreshes every
+/// `refresh`, for content that names its frame `rate` period or none.
+pub fn game_frame(
+    key: u64,
+    at: std::time::Instant,
+    refresh: std::time::Duration,
+    rate: Option<std::time::Duration>,
+) {
+    hints::game_frame(key, at, refresh, rate);
+}
+
+/// The clamps of game `key`'s handed-over threads that changed since the
+/// last call; a released thread has floor 0 and ceiling 1024.
+pub fn game_floors(key: u64) -> Option<Vec<Clamp>> {
+    hints::game_floors(key)
+}
+
+/// Whether the focused window is fullscreen content paced to a frame rate it
+/// named, whose frames have a floor of their own: input then raises neither
+/// its threads' floor nor the GPU's.
+pub fn paced_content(paced: bool) {
+    hints::paced_content(paced);
+}
+
+/// The utilization floor the semantic hints give the focused application's
+/// frame threads now, for a client that passes it on to the process that
+/// makes its content. None when the CPU hints are off.
+pub fn focused_floor() -> Option<u32> {
+    hints::focused_floor()
+}
+
 /// The user produced an input event.
 pub fn note_interaction() {
     hints::note_interaction();
@@ -242,7 +336,13 @@ pub fn note_interaction() {
 /// Some output was powered on, or every output was powered off.
 pub fn outputs_visible(visible: bool) {
     let (state, changed) = &OUTPUTS_VISIBLE;
-    *state.lock().unwrap_or_else(PoisonError::into_inner) = visible;
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let woke = visible && !guard.visible;
+    guard.visible = visible;
+    if woke {
+        guard.wake_epoch = guard.wake_epoch.wrapping_add(1);
+    }
+    drop(guard);
     changed.notify_all();
 }
 
@@ -529,18 +629,48 @@ fn start_priority_guard() {
             .name("denial-priority-guard".into())
             .spawn(|| {
                 normalize_current_worker("priority-guard");
+                let mut backoff = PriorityGuardBackoff::new();
+                let mut observed_epoch = {
+                    let (state, _) = &OUTPUTS_VISIBLE;
+                    state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .wake_epoch
+                };
                 loop {
-                    std::thread::sleep(PRIORITY_GUARD_INTERVAL);
                     let (state, changed) = &OUTPUTS_VISIBLE;
-                    drop(
-                        changed
-                            .wait_while(
-                                state.lock().unwrap_or_else(PoisonError::into_inner),
-                                |visible| !*visible,
-                            )
-                            .unwrap_or_else(PoisonError::into_inner),
-                    );
-                    contain_unregistered_priority_threads();
+                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let deadline = Instant::now() + backoff.interval();
+                    loop {
+                        if !guard.visible {
+                            guard = changed
+                                .wait_while(guard, |state| !state.visible)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if guard.wake_epoch != observed_epoch {
+                            observed_epoch = guard.wake_epoch;
+                            backoff.reset();
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next_guard, wait_result) = changed
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard = next_guard;
+                        if wait_result.timed_out() && guard.visible {
+                            if guard.wake_epoch != observed_epoch {
+                                observed_epoch = guard.wake_epoch;
+                                backoff.reset();
+                            }
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    let drift_detected = contain_unregistered_priority_threads_inner();
+                    backoff.record_scan(drift_detected);
                 }
             });
         if let Err(error) = spawn {
@@ -609,7 +739,6 @@ fn promote_and_log(role: PriorityRole) {
 /// Display and raster work participates in presentation latency; background
 /// and normal engine workers explicitly discard any policy inherited from
 /// their creator.
-#[cfg(feature = "flutter")]
 pub unsafe extern "C" fn set_flutter_thread_priority(priority: sys::FlutterThreadPriority) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let Some(role) = flutter_realtime_role(priority) else {
@@ -651,6 +780,8 @@ pub fn normalize_current_worker(role: &'static str) {
             | "session power"
             | "notifications"
             | "orientation"
+            | "sensors"
+            | "placement-io"
             | "screenshot-writer"
             | "xembed tray"
             | "child-reaper"
@@ -685,8 +816,15 @@ fn normalize_current_thread() -> io::Result<()> {
 /// registered compositor/Flutter thread set. This is a defense for native
 /// libraries whose internal pthreads inherit Linux scheduling attributes.
 pub fn contain_unregistered_priority_threads() {
+    let _ = contain_unregistered_priority_threads_inner();
+}
+
+/// Scans unsettled process threads and returns true when priority drift was
+/// detected or when any newly created thread has not yet reached
+/// [`THREAD_SETTLE_AGE`].
+fn contain_unregistered_priority_threads_inner() -> bool {
     let Ok(tasks) = fs::read_dir("/proc/self/task") else {
-        return;
+        return false;
     };
     let present = tasks
         .flatten()
@@ -699,18 +837,24 @@ pub fn contain_unregistered_priority_threads() {
     let due = present.difference(&settled).copied().collect::<Vec<_>>();
     // Read the ages before the checks, so a thread counts as settled only if
     // it already was when it was checked.
-    settled.extend(
-        due.iter()
-            .copied()
-            .filter(|tid| thread_age(*tid).is_some_and(|age| age >= THREAD_SETTLE_AGE)),
-    );
-    drop(settled);
-    placement::reconcile(&due);
-    if SCHEDULING_ENABLED.load(Ordering::Acquire) {
-        for tid in due {
-            contain_thread_priority(tid);
+    let mut newly_settled = 0usize;
+    for &tid in &due {
+        if thread_age(tid).is_some_and(|age| age >= THREAD_SETTLE_AGE) {
+            settled.insert(tid);
+            newly_settled += 1;
         }
     }
+    drop(settled);
+    placement::reconcile(&due);
+    let mut drift_detected = newly_settled < due.len();
+    if SCHEDULING_ENABLED.load(Ordering::Acquire) {
+        for tid in due {
+            if contain_thread_priority(tid) {
+                drift_detected = true;
+            }
+        }
+    }
+    drift_detected
 }
 
 fn thread_age(tid: libc::pid_t) -> Option<Duration> {
@@ -738,15 +882,15 @@ fn thread_age(tid: libc::pid_t) -> Option<Duration> {
     Some(now.saturating_sub(Duration::from_secs_f64(started as f64 / ticks as f64)))
 }
 
-fn contain_thread_priority(tid: libc::pid_t) {
+fn contain_thread_priority(tid: libc::pid_t) -> bool {
     if is_registered_priority_thread(tid) {
-        return;
+        return false;
     }
     let policy = scheduler_policy(tid).ok();
     let realtime = policy.is_some_and(is_realtime_policy);
     let elevated_nice = nice_for_tid(tid).is_ok_and(|nice| nice < 0);
     if !realtime && !elevated_nice {
-        return;
+        return false;
     }
     let scheduler_demoted = !realtime
         || set_scheduler(
@@ -771,6 +915,7 @@ fn contain_thread_priority(tid: libc::pid_t) {
             "could not remove inherited CPU priority from an unregistered helper thread"
         );
     }
+    true
 }
 
 fn is_registered_priority_thread(tid: libc::pid_t) -> bool {
@@ -790,7 +935,6 @@ fn normal_policy_preserving_reset(policy: libc::c_int) -> libc::c_int {
     libc::SCHED_OTHER | (policy & libc::SCHED_RESET_ON_FORK)
 }
 
-#[cfg(feature = "flutter")]
 fn flutter_realtime_role(priority: sys::FlutterThreadPriority) -> Option<PriorityRole> {
     match priority {
         sys::FlutterThreadPriority_kDisplay => Some(PriorityRole::FlutterDisplay),
@@ -1374,5 +1518,29 @@ mod tests {
         assert_eq!(floor.transition(false, start + UI_FLOOR_HOLD), None);
         let idle = Duration::from_secs(5);
         assert_eq!(floor.limit_dispatch_timeout(start, idle), idle);
+    }
+
+    #[test]
+    fn priority_guard_backoff_steps_up_and_resets_on_drift() {
+        let mut backoff = PriorityGuardBackoff::new();
+        assert_eq!(backoff.interval(), Duration::from_secs(2));
+        backoff.record_scan(false);
+        assert_eq!(backoff.interval(), Duration::from_secs(5));
+        backoff.record_scan(false);
+        assert_eq!(backoff.interval(), Duration::from_secs(15));
+        backoff.record_scan(false);
+        assert_eq!(backoff.interval(), Duration::from_secs(60));
+        // Steady state remains capped at 60 s across subsequent clean scans.
+        backoff.record_scan(false);
+        assert_eq!(backoff.interval(), Duration::from_secs(60));
+        // Correcting a drift immediately resets back to 2 s.
+        backoff.record_scan(true);
+        assert_eq!(backoff.interval(), Duration::from_secs(2));
+        // Wake reset also returns to 2 s from any higher step.
+        backoff.record_scan(false);
+        backoff.record_scan(false);
+        assert_eq!(backoff.interval(), Duration::from_secs(15));
+        backoff.reset();
+        assert_eq!(backoff.interval(), Duration::from_secs(2));
     }
 }

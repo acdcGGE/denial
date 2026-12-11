@@ -4,7 +4,7 @@
 //! bounded and verified before it is inspected; generated unchecked accessors
 //! never see bytes supplied directly by Flutter.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
@@ -99,6 +99,8 @@ const MAX_KEYBOARD_PANEL_HEIGHT: u32 = 16_384;
 const MAX_KEYBOARD_PANEL_DURATION_MS: u32 = 10_000;
 /// Longest word the keyboard asks suggestions for, in characters.
 const MAX_PREDICTION_WORD_CHARS: usize = 64;
+/// A swipe of several seconds at a 240 Hz touch rate.
+const MAX_SWIPE_SAMPLES: usize = 4096;
 const MAX_PREDICTION_SUGGESTIONS: usize = 16;
 
 pub const INPUT_LAYOUT_KEYBOARD_CAPTURE: u32 = 1 << 0;
@@ -328,6 +330,19 @@ pub struct TextPredictionRequest {
     /// pitches from the key's center.
     pub touches: Vec<Option<(f32, f32)>>,
     pub manual_capital: bool,
+    /// A swipe across the letters instead of a typed word, which is then
+    /// empty; see [`SwipeSample`].
+    pub swipe: Vec<SwipeSample>,
+}
+
+/// One sample of a swipe's path: `x` in letter pitches right of the center
+/// of the top letter row's first key, `y` in row pitches below it, `ms`
+/// since the finger landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeSample {
+    pub x: f32,
+    pub y: f32,
+    pub ms: u32,
 }
 
 /// Suggestions for the newest [`TextPredictionRequest`].
@@ -438,6 +453,7 @@ pub enum WindowAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShellAction {
+    #[allow(dead_code)]
     Applications,
     Dashboard,
     #[allow(dead_code)]
@@ -857,6 +873,8 @@ pub struct WindowDescription {
     /// The client draws its own title bar; the shell's frame leaves its
     /// title bar out.
     pub client_title_bar: bool,
+    /// The client asked for the user and has not had the focus since.
+    pub wants_attention: bool,
 }
 
 /// A desktop pet (denial-pet-v1) as the shell knows it. A held pet is drawn
@@ -961,6 +979,14 @@ pub struct WireBridge {
     pending_input_layout: Option<InputLayoutSnapshot>,
     input_layout_scratch: InputLayoutSnapshot,
     input_layout_identities_scratch: HashSet<u64>,
+    window_surface_ids_scratch: HashSet<u64>,
+    snapshot_surface_ids_scratch: HashSet<u64>,
+    previous_window_index_scratch: HashMap<u64, usize>,
+    changed_window_indices_scratch: Vec<usize>,
+    window_order_scratch: Vec<u64>,
+    restored_window_ids_scratch: Vec<u64>,
+    snapshot_windows_scratch: Vec<WIPOffset<fb::Window<'static>>>,
+    snapshot_surface_layers_scratch: Vec<WIPOffset<fb::SurfaceLayer<'static>>>,
     pending_window_commands: VecDeque<WindowCommand>,
     pending_keyboard_commands: VecDeque<KeyboardCommand>,
     pending_text_prediction: Option<TextPredictionRequest>,
@@ -969,6 +995,8 @@ pub struct WireBridge {
     pending_settings_commands: VecDeque<SettingsCommand>,
     pending_theme_accent: Option<u32>,
     pending_plugin_actions: Option<crate::plugin_actions::ActionCatalog>,
+    pending_settings_pages: Option<Vec<serde_json::Value>>,
+    pending_window_rules: Option<Vec<crate::wayland_frontend::WindowRule>>,
     pending_work_area: Option<WorkAreaOptions>,
     next_sequence: u64,
 }
@@ -1003,6 +1031,14 @@ impl WireBridge {
             pending_input_layout: None,
             input_layout_scratch: InputLayoutSnapshot::default(),
             input_layout_identities_scratch: HashSet::new(),
+            window_surface_ids_scratch: HashSet::new(),
+            snapshot_surface_ids_scratch: HashSet::new(),
+            previous_window_index_scratch: HashMap::new(),
+            changed_window_indices_scratch: Vec::new(),
+            window_order_scratch: Vec::new(),
+            restored_window_ids_scratch: Vec::new(),
+            snapshot_windows_scratch: Vec::new(),
+            snapshot_surface_layers_scratch: Vec::new(),
             pending_window_commands: VecDeque::new(),
             pending_keyboard_commands: VecDeque::new(),
             pending_text_prediction: None,
@@ -1011,6 +1047,8 @@ impl WireBridge {
             pending_settings_commands: VecDeque::new(),
             pending_theme_accent: None,
             pending_plugin_actions: None,
+            pending_settings_pages: None,
+            pending_window_rules: None,
             pending_work_area: None,
             next_sequence: 1,
         })
@@ -1062,13 +1100,21 @@ impl WireBridge {
         self.pending_settings_commands.drain(..)
     }
 
-    /// Takes the latest resolved shell accent. Theme state is intentionally
-    /// last-writer-wins: wallpaper extraction and setting changes may finish
-    /// in the same event-loop turn, and only the final color is observable.
     pub fn take_plugin_actions(&mut self) -> Option<crate::plugin_actions::ActionCatalog> {
         self.pending_plugin_actions.take()
     }
 
+    pub fn take_settings_pages(&mut self) -> Option<Vec<serde_json::Value>> {
+        self.pending_settings_pages.take()
+    }
+
+    pub fn take_window_rules(&mut self) -> Option<Vec<crate::wayland_frontend::WindowRule>> {
+        self.pending_window_rules.take()
+    }
+
+    /// Takes the latest resolved shell accent. Theme state is intentionally
+    /// last-writer-wins: wallpaper extraction and setting changes may finish
+    /// in the same event-loop turn, and only the final color is observable.
     pub fn take_theme_accent(&mut self) -> Option<u32> {
         self.pending_theme_accent.take()
     }
@@ -1116,6 +1162,7 @@ fn validate_topology(snapshot: &TopologySnapshot, atlas: &AtlasPlan) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_windows(windows: &[WindowDescription]) -> Result<(), WireError> {
     if windows.len() > MAX_WINDOWS {
         return Err(WireError::Count);

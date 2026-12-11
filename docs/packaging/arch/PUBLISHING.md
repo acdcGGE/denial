@@ -257,7 +257,7 @@ Denial uses a named Flutter generation rather than treating
 compatibility capability is:
 
 ```text
-3.47.5.denial3
+3.47.5.denial4
 ```
 
 Its human-readable generation identifier is:
@@ -302,7 +302,7 @@ the versioned virtual capability separately:
 ```bash
 pkgver="${DENIAL_PACKAGE_VERSION}"
 epoch=1
-_flutter_generation=3.47.5.denial3
+_flutter_generation=3.47.5.denial4
 
 provides=("denial-flutter-engine-abi=${_flutter_generation}")
 ```
@@ -316,7 +316,7 @@ provides=("denial-flutter-aot-generation=${_flutter_generation}")
 The Denial package declares:
 
 ```bash
-_flutter_generation=3.47.5.denial3
+_flutter_generation=3.47.5.denial4
 
 depends+=(
   denial-flutter-engine
@@ -411,8 +411,8 @@ sources of truth. The exact release inputs are the immutable commits in
 
 - Flutter: [`denialwm/flutter`](https://github.com/denialwm/flutter),
   branch `denial/3.47.5`, exact commit in `.flutter.revision`;
-- Skia: [`denialwm/skia`](https://github.com/denialwm/skia),
-  branch `denial/3.47.5-r1`, exact commit in `.skia.revision`.
+- Skia: upstream [`skia.googlesource.com/skia`](https://skia.googlesource.com/skia),
+  exact commit in `.skia.revision` (synced via Flutter `DEPS`).
 
 The engine portions of these histories were independently verified on
 2026-07-25; the three Flutter framework/tool commits were migrated and tested
@@ -499,11 +499,9 @@ directory.
 It provisions and verifies build-only source at the locked revisions, compares
 generated GN arguments with the committed configuration, and verifies all
 three engine checksums. An unchanged lock is an artifact-cache hit; compatible
-Ninja outputs may support an incremental rebuild. Developers edit only
-`/mnt/exty/denial-flutter-fork-3.44.7` and
-`/mnt/exty/denial-skia-fork-3.44.7`; CI validates or provisions a detached
-projection of the lock. Neither local nor CI cache copies are authoritative
-source trees.
+Ninja outputs may support an incremental rebuild. Developers edit only `/mnt/exty/denial-flutter-fork-3.44.7`; CI validates or
+provisions a detached projection of the lock. Neither local nor CI cache copies
+are authoritative source trees.
 
 For an upgrade, rebase the logical commits and review semantic drift with
 `git range-diff`:
@@ -1089,9 +1087,9 @@ public/
 ├── apt/
 │   ├── pool/main/d/denial/
 │   └── dists/{trixie,noble}/
-├── rpm/fedora/44/{x86_64,aarch64}/
-│   ├── Packages/
-│   └── repodata/
+├── rpm/fedora/
+│   ├── 44/{x86_64,aarch64}/{Packages,repodata}/
+│   └── 45/{x86_64,aarch64}/repodata/
 ├── downloads/{x86_64,aarch64}/
 ├── aarch64/
 ├── x86_64/
@@ -1385,7 +1383,7 @@ The workflow itself:
   each direct-download format;
 - creates and verifies signed `denial.db` and `denial.files` databases;
 - creates and verifies trixie/noble APT indexes, signed Release metadata,
-  Fedora 44 DNF metadata, and embedded RPM signatures;
+  Fedora 44 and 45 DNF metadata, and embedded RPM signatures;
 - materializes every Pages alias as a regular file;
 - re-verifies the complete signed tree in a job with no secret key;
 - uploads the tree to `packages.denialwm.org`, creates a draft GitHub

@@ -855,6 +855,43 @@ fn scrolling_swap_size_setting_is_validated_and_persisted() {
 }
 
 #[test]
+fn focus_follows_cursor_is_off_until_set_and_persists() {
+    let temporary = TemporaryDirectory::new("settings-focus-follows-cursor");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert!(!manager.focus_follows_cursor());
+    for enabled in [true, false] {
+        let update = manager
+            .prepare_shell_update(
+                manager.revision(),
+                &shell_document(serde_json::json!({
+                    "appearance": {"colorSchemePreference": "preferDark"},
+                    "layout": {"focusFollowsCursor": enabled}
+                })),
+            )
+            .unwrap();
+        manager.commit(update).unwrap();
+        assert_eq!(manager.focus_follows_cursor(), enabled);
+        assert_eq!(
+            SettingsManager::load_path(path.clone())
+                .unwrap()
+                .focus_follows_cursor(),
+            enabled
+        );
+    }
+    for invalid in [Value::Null, Value::from(1), Value::from("true")] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "layout": {"focusFollowsCursor": invalid}
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
+}
+
+#[test]
 fn keyboard_resize_step_defaults_and_validates_on_load_and_update() {
     use super::super::keyboard_resize::ResizeStep;
     let temporary = TemporaryDirectory::new("keyboard-resize-step");
@@ -1136,4 +1173,149 @@ fn always_on_display_settings_default_on_and_follow_the_document() {
     let manager = SettingsManager::load_path(path).unwrap();
     assert!(!manager.always_on_display());
     assert!(!manager.fingerprint_while_dark());
+}
+
+#[test]
+fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
+    let temporary = TemporaryDirectory::new("settings-bg-persist");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    // Long debounce ensures all three rapid commits coalesce into a single
+    // disk write flushed synchronously when the manager drops.
+    manager.enable_background_persist(Duration::from_secs(10));
+
+    for size in [24, 32, 48] {
+        let update = shell_document(serde_json::json!({
+            "appearance": {
+                "colorSchemePreference": "preferDark",
+                "cursorSize": size
+            }
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &update)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+    }
+
+    assert_eq!(manager.cursor_size(), 48);
+    // While debounced writes are pending, external reload ignores our stale disk image.
+    assert!(manager.prepare_external_reload().unwrap().is_none());
+    let worker_writes_before_drop = manager.persist_worker.as_ref().unwrap().write_count();
+    assert_eq!(worker_writes_before_drop, 0);
+
+    drop(manager);
+
+    let reloaded = SettingsManager::load_path(path).unwrap();
+    assert_eq!(reloaded.cursor_size(), 48);
+}
+
+#[test]
+fn prediction_languages_default_normalize_and_validate() {
+    let temporary = TemporaryDirectory::new("settings-prediction-languages");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(manager.prediction_languages(), &["en".to_owned()]);
+
+    for (input, expected) in [
+        (
+            serde_json::json!(["en", "it", "de"]),
+            vec!["en".to_owned(), "it".to_owned(), "de".to_owned()],
+        ),
+        (
+            serde_json::json!(["IT", "en", "it"]),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (serde_json::json!([]), Vec::<String>::new()),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {"predictionLanguages": input}
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &document)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+        assert_eq!(manager.prediction_languages(), expected.as_slice());
+        assert_eq!(
+            SettingsManager::load_path(path.clone())
+                .unwrap()
+                .prediction_languages(),
+            expected.as_slice()
+        );
+    }
+
+    for invalid in [
+        serde_json::json!("en"),
+        serde_json::json!([1]),
+        serde_json::json!([""]),
+        serde_json::json!(["en/us"]),
+        serde_json::json!(["aaaaaaaaaaaaaaaaa"]),
+        serde_json::json!(["en", "de", "es", "fr", "it", "nl", "pt", "pl", "sv"]),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {"predictionLanguages": invalid}
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
+
+    // Active prediction language narrows multi-language predictions and
+    // falls back to all enabled languages when null or no longer enabled.
+    for (languages, active, expected) in [
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!(null),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("IT"),
+            vec!["it".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("en"),
+            vec!["en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("de"),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it"]),
+            serde_json::json!("it"),
+            vec!["it".to_owned()],
+        ),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {
+                "predictionLanguages": languages,
+                "activePredictionLanguage": active,
+            }
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &document)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+        assert_eq!(manager.active_prediction_languages(), expected);
+    }
+
+    for invalid_active in [serde_json::json!(42), serde_json::json!("bad/code")] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {
+                "predictionLanguages": ["en", "it"],
+                "activePredictionLanguage": invalid_active,
+            }
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
 }

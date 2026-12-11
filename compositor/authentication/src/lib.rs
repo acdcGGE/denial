@@ -464,94 +464,114 @@ struct PamConversationContext<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
+struct PamResponsesGuard {
+    ptr: *mut PamResponse,
+    count: usize,
+}
+
+impl PamResponsesGuard {
+    fn into_raw(mut self) -> *mut PamResponse {
+        let ptr = self.ptr;
+        self.ptr = ptr::null_mut();
+        ptr
+    }
+}
+
+impl Drop for PamResponsesGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: ptr holds count initialized PamResponse entries allocated
+            // by calloc and has not been handed over to PAM.
+            unsafe { clear_pam_responses(self.ptr, self.count) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
 unsafe extern "C" fn pam_conversation(
     count: c_int,
     messages: *mut *const PamMessage,
     output: *mut *mut PamResponse,
     userdata: *mut c_void,
 ) -> c_int {
-    if userdata.is_null()
-        || output.is_null()
-        || messages.is_null()
-        || count <= 0
-        || count > PAM_MAX_NUM_MSG
-    {
-        return PAM_CONV_ERR;
-    }
-    // SAFETY: PamBackend keeps the stack context alive for the full PAM call.
-    let context = unsafe { &mut *userdata.cast::<PamConversationContext<'_>>() };
-    if (context.cancelled)() {
-        return PAM_CONV_ERR;
-    }
-    let count = count as usize;
-    // SAFETY: calloc receives a checked small count and the complete response size.
-    let responses = unsafe { libc::calloc(count, size_of::<PamResponse>()) }.cast::<PamResponse>();
-    if responses.is_null() {
-        return PAM_BUF_ERR;
-    }
-
-    for index in 0..count {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if userdata.is_null()
+            || output.is_null()
+            || messages.is_null()
+            || count <= 0
+            || count > PAM_MAX_NUM_MSG
+        {
+            return PAM_CONV_ERR;
+        }
+        // SAFETY: PamBackend keeps the stack context alive for the full PAM call.
+        let context = unsafe { &mut *userdata.cast::<PamConversationContext<'_>>() };
         if (context.cancelled)() {
-            // SAFETY: responses contains exactly count initialized zeroed entries.
-            unsafe { clear_pam_responses(responses, count) };
             return PAM_CONV_ERR;
         }
-        // SAFETY: PAM supplied count message pointers for callback life.
-        let message = unsafe { *messages.add(index) };
-        if message.is_null() {
-            // SAFETY: responses contains exactly count initialized zeroed entries.
-            unsafe { clear_pam_responses(responses, count) };
-            return PAM_CONV_ERR;
-        }
-        // SAFETY: message is non-null and points to the active PAM record.
-        let message = unsafe { &*message };
-        let style = match message.msg_style {
-            PAM_PROMPT_ECHO_OFF => PromptStyle::EchoOff,
-            PAM_PROMPT_ECHO_ON => PromptStyle::EchoOn,
-            PAM_TEXT_INFO => PromptStyle::Info,
-            PAM_ERROR_MSG => PromptStyle::Error,
-            _ => {
-                // SAFETY: responses contains exactly count initialized entries.
-                unsafe { clear_pam_responses(responses, count) };
-                return PAM_CONV_ERR;
-            }
-        };
-        let text = if message.msg.is_null() {
-            String::new()
-        } else {
-            // SAFETY: PAM messages are NUL-terminated for callback life.
-            unsafe { CStr::from_ptr(message.msg) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        let Some(mut response) = (context.conversation)(style, &text) else {
-            // SAFETY: responses contains exactly count initialized entries.
-            unsafe { clear_pam_responses(responses, count) };
-            return PAM_CONV_ERR;
-        };
-        if !style.requires_response() {
-            continue;
-        }
-        let length = response.as_bytes().len();
-        // SAFETY: the extra terminator byte is checked by the protocol's 4 KiB bound.
-        let destination = unsafe { libc::calloc(length + 1, 1) }.cast::<u8>();
-        if destination.is_null() {
-            response.clear();
-            // SAFETY: responses contains exactly count initialized entries.
-            unsafe { clear_pam_responses(responses, count) };
+        let count = count as usize;
+        // SAFETY: calloc receives a checked small count and the complete response size.
+        let raw_responses =
+            unsafe { libc::calloc(count, size_of::<PamResponse>()) }.cast::<PamResponse>();
+        if raw_responses.is_null() {
             return PAM_BUF_ERR;
         }
-        // SAFETY: destination has length + 1 bytes and response has length bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(response.as_bytes().as_ptr(), destination, length);
-            (*responses.add(index)).resp = destination.cast();
-        }
-        response.clear();
-    }
+        let responses = PamResponsesGuard {
+            ptr: raw_responses,
+            count,
+        };
 
-    // SAFETY: output is a valid PAM-owned out pointer for this callback.
-    unsafe { *output = responses };
-    PAM_SUCCESS
+        for index in 0..count {
+            if (context.cancelled)() {
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: PAM supplied count message pointers for callback life.
+            let message = unsafe { *messages.add(index) };
+            if message.is_null() {
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: message is non-null and points to the active PAM record.
+            let message = unsafe { &*message };
+            let style = match message.msg_style {
+                PAM_PROMPT_ECHO_OFF => PromptStyle::EchoOff,
+                PAM_PROMPT_ECHO_ON => PromptStyle::EchoOn,
+                PAM_TEXT_INFO => PromptStyle::Info,
+                PAM_ERROR_MSG => PromptStyle::Error,
+                _ => return PAM_CONV_ERR,
+            };
+            let text = if message.msg.is_null() {
+                String::new()
+            } else {
+                // SAFETY: PAM messages are NUL-terminated for callback life.
+                unsafe { CStr::from_ptr(message.msg) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let Some(mut response) = (context.conversation)(style, &text) else {
+                return PAM_CONV_ERR;
+            };
+            if !style.requires_response() {
+                continue;
+            }
+            let length = response.as_bytes().len();
+            // SAFETY: the extra terminator byte is checked by the protocol's 4 KiB bound.
+            let destination = unsafe { libc::calloc(length + 1, 1) }.cast::<u8>();
+            if destination.is_null() {
+                response.clear();
+                return PAM_BUF_ERR;
+            }
+            // SAFETY: destination has length + 1 bytes and response has length bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(response.as_bytes().as_ptr(), destination, length);
+                (*responses.ptr.add(index)).resp = destination.cast();
+            }
+            response.clear();
+        }
+
+        // SAFETY: output is a valid PAM-owned out pointer for this callback.
+        unsafe { *output = responses.into_raw() };
+        PAM_SUCCESS
+    }))
+    .unwrap_or(PAM_CONV_ERR)
 }
 
 unsafe fn clear_pam_responses(responses: *mut PamResponse, count: usize) {
@@ -598,7 +618,10 @@ impl AuthenticationBackend for PamBackend {
     /// policy.
     fn validate_account(&self) -> Result<(), String> {
         let username = CString::new(current_username()).map_err(|error| error.to_string())?;
-        let mut conversation = |_style: PromptStyle, _message: &str| None;
+        let mut conversation = |style: PromptStyle, _message: &str| match style {
+            PromptStyle::Info => Some(SecureString::new(&[])),
+            _ => None,
+        };
         let cancelled = || false;
         let mut context = PamConversationContext {
             conversation: &mut conversation,
@@ -863,13 +886,22 @@ struct AuthenticationState {
     /// The reader has armed since deniald started, so the lock screen keeps
     /// marking the sensor while it re-arms between scans.
     fingerprint_known: bool,
+    /// A verification has ended with an answer from the reader (armed or
+    /// not) since deniald started; until then `fingerprint_known` is unknown
+    /// rather than false.
+    fingerprint_tried: bool,
     /// The lock screen shows its fingerprint face rather than a typed
     /// credential; the reader is armed only then.
     fingerprint_offered: bool,
     /// The user's switch in Settings; off keeps the reader unarmed.
     fingerprint_enabled: bool,
-    /// Under-display sensor as panel fractions: x, y, width, height.
+    /// Under-display sensor as panel fractions: x, y, width, height, in the
+    /// panel's native orientation.
     fingerprint_sensor: Option<[f64; 4]>,
+    /// The sensor output's current transform as a wire name ("normal",
+    /// "90", "flipped-270"...): the shell maps the sensor through it, so
+    /// the mark stays on the sensor while the screen turns.
+    fingerprint_transform: &'static str,
     /// The reader serves the lock screen or an application, so the shell
     /// marks the sensor.
     fingerprint_wanted: bool,
@@ -961,19 +993,28 @@ impl SharedAuthentication {
 
 pub struct AuthenticationController {
     shared: Arc<SharedAuthentication>,
+    /// The profile gave the under-display sensor a location.
+    fingerprint_sensor: bool,
+    /// The output it sits under, when the profile names one.
+    fingerprint_output: Option<String>,
     worker: Mutex<Option<JoinHandle<()>>>,
     fingerprint_worker: Mutex<Option<JoinHandle<()>>>,
-    session_worker: Mutex<Option<JoinHandle<()>>>,
-    capability_worker: Mutex<Option<JoinHandle<()>>>,
+    session_worker: Mutex<Option<denial_platform::services::Task<()>>>,
+    capability_worker: Mutex<Option<denial_platform::services::Task<()>>>,
 }
 
 impl AuthenticationController {
     pub fn new(start_locked: bool) -> io::Result<Self> {
-        let controller = Self::with_backend(
+        let mut controller = Self::with_backend(
             default_backend(),
             pin::PinStore::for_current_user(),
             start_locked,
         )?;
+        if let Some((output, sensor)) = fingerprint::sensor_profile() {
+            lock_unpoisoned(&controller.shared.state).fingerprint_sensor = Some(sensor);
+            controller.fingerprint_sensor = true;
+            controller.fingerprint_output = output;
+        }
         match crate::haptics::HapticsClient::new() {
             Ok(client) => {
                 let _ = controller.shared.haptics.set(client);
@@ -991,20 +1032,10 @@ impl AuthenticationController {
         lock_unpoisoned(&controller.shared.state).account_credential =
             lock_capability::Capability::Pending;
         let shared = Arc::clone(&controller.shared);
-        let worker = thread::Builder::new()
-            .name("denial-lock-capability".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("lock capability");
-                lock_capability::run_worker(&shared);
-            })?;
+        let worker = denial_platform::services::spawn(lock_capability::run_worker(shared))?;
         *lock_unpoisoned(&controller.capability_worker) = Some(worker);
         let shared = Arc::clone(&controller.shared);
-        let worker = thread::Builder::new()
-            .name("denial-logind-lock".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("logind lock");
-                session_lock::run_worker(&shared);
-            })?;
+        let worker = denial_platform::services::spawn(session_lock::run_worker(shared))?;
         *lock_unpoisoned(&controller.session_worker) = Some(worker);
         Ok(controller)
     }
@@ -1044,9 +1075,11 @@ impl AuthenticationController {
                 fingerprint_ready: false,
                 fingerprint_scanning: false,
                 fingerprint_known: false,
+                fingerprint_tried: false,
                 fingerprint_offered: true,
                 fingerprint_enabled: true,
                 fingerprint_sensor: None,
+                fingerprint_transform: "normal",
                 fingerprint_wanted: false,
                 app_request: None,
                 next_app_request: 1,
@@ -1075,6 +1108,8 @@ impl AuthenticationController {
             })?;
         Ok(Self {
             shared,
+            fingerprint_sensor: false,
+            fingerprint_output: None,
             worker: Mutex::new(Some(worker)),
             fingerprint_worker: Mutex::new(None),
             session_worker: Mutex::new(None),
@@ -1187,12 +1222,36 @@ impl AuthenticationController {
         self.shared.notify();
     }
 
+    /// Whether an under-display fingerprint sensor has a location, and the
+    /// output it sits under when its profile names one.
+    pub fn fingerprint_sensor_output(&self) -> Option<Option<&str>> {
+        self.fingerprint_sensor
+            .then(|| self.fingerprint_output.as_deref())
+    }
+
+    /// The sensor output turned: the shell learns its transform (a wire
+    /// name such as "90") so the mark stays on the sensor.
+    pub fn set_fingerprint_sensor_transform(&self, transform: &'static str) {
+        let mut state = lock_unpoisoned(&self.shared.state);
+        if state.fingerprint_transform == transform {
+            return;
+        }
+        state.fingerprint_transform = transform;
+        if state.fingerprint_known {
+            self.shared
+                .push_event(credential_event(&self.shared, &state));
+        }
+    }
+
     /// The lock screen marks the fingerprint sensor on the screen: a reader
     /// with prints has armed, fingerprint unlock is on and the sensor sits
-    /// under the display.
+    /// under the display. Before the reader's first answer it counts as
+    /// marked: the first lock arms it only after the screen goes dark.
     pub fn fingerprint_marked(&self) -> bool {
         let state = lock_unpoisoned(&self.shared.state);
-        state.fingerprint_known && state.fingerprint_allowed() && state.fingerprint_sensor.is_some()
+        (state.fingerprint_known || !state.fingerprint_tried)
+            && state.fingerprint_allowed()
+            && state.fingerprint_sensor.is_some()
     }
 
     /// Explicit locks remain unconditional. An account without any credential
@@ -1391,11 +1450,8 @@ impl Drop for AuthenticationController {
         self.shared.notify();
         self.shared.capability_stop.wake();
         for worker in [&self.session_worker, &self.capability_worker] {
-            if lock_unpoisoned(worker)
-                .take()
-                .is_some_and(|worker| worker.join().is_err())
-            {
-                warn!("session lock worker panicked during shutdown");
+            if let Some(task) = lock_unpoisoned(worker).take() {
+                async_io::block_on(task.cancel());
             }
         }
         if lock_unpoisoned(&self.fingerprint_worker)
@@ -1628,7 +1684,10 @@ fn credential_event(
         let sensor = state.fingerprint_sensor.map_or_else(
             || serde_json::json!({}),
             |[x, y, width, height]| {
-                serde_json::json!({"x": x, "y": y, "width": width, "height": height})
+                serde_json::json!({
+                    "x": x, "y": y, "width": width, "height": height,
+                    "transform": state.fingerprint_transform,
+                })
             },
         );
         serde_json::json!({

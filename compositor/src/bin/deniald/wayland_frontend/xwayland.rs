@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use denial_core::topology::SCALE_BASE;
@@ -11,8 +12,8 @@ use smithay::reexports::calloop::channel::Event as ChannelEvent;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::compositor::{CompositorClientState, add_pre_commit_hook, with_states};
@@ -35,7 +36,6 @@ use smithay::xwayland::{
 };
 use tracing::{debug, error, info, warn};
 
-#[cfg(feature = "flutter")]
 use super::super::PendingWindowEvent;
 use super::super::RuntimeState;
 use super::focus::request_keyboard_focus;
@@ -44,7 +44,6 @@ use super::window_management::{
     ManagedClientStateRequest, apply_managed_client_state_request, managed_client_grab_allowed,
     store_client_restore_geometry,
 };
-#[cfg(feature = "flutter")]
 use super::window_management::{
     apply_managed_minimize, queue_restored_window_state, queue_window_placement,
 };
@@ -53,7 +52,6 @@ use super::{
     centered_transient_geometry, clamp_window_geometry, constrain_dimension,
     pointer_grab_drives_window,
 };
-#[cfg(feature = "flutter")]
 use super::{WindowPlacementChange, WindowPlacementPhase};
 
 #[path = "xwayland/frame_input.rs"]
@@ -82,7 +80,6 @@ struct ActiveXWayland {
     xwm: Option<X11Wm>,
     frame_input: Option<frame_input::FrameInputShapes>,
     frame_input_source: Option<RegistrationToken>,
-    #[cfg(feature = "flutter")]
     xembed_tray: Option<super::super::xembed_tray::XEmbedTray>,
     client: Client,
     /// The server's event source. It holds the display's lock and socket, so
@@ -95,6 +92,8 @@ struct ActiveXWayland {
     /// The settings' apps scale, which X11 apps get through their DPI.
     apps_scale: f64,
     display: u32,
+    resource_dpi: ResourceDpiPublisher,
+    last_configure_geometry: HashMap<u32, Rectangle<i32, Logical>>,
 }
 
 impl ActiveXWayland {
@@ -143,7 +142,6 @@ impl XWaylandState {
                 xwm: None,
                 frame_input: None,
                 frame_input_source: None,
-                #[cfg(feature = "flutter")]
                 xembed_tray: None,
                 client,
                 source: Some(source),
@@ -153,6 +151,8 @@ impl XWaylandState {
                 scale_120,
                 apps_scale,
                 display: xdisplay,
+                resource_dpi: ResourceDpiPublisher::default(),
+                last_configure_geometry: HashMap::new(),
             }),
         })
     }
@@ -217,7 +217,6 @@ impl XWaylandState {
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn take_xembed_event_signal(&self) -> bool {
         self.active
             .as_ref()
@@ -225,7 +224,6 @@ impl XWaylandState {
             .is_some_and(super::super::xembed_tray::XEmbedTray::take_event_signal)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn try_xembed_event(&self) -> Option<crate::xembed_tray_protocol::XEmbedTrayEvent> {
         self.active
             .as_ref()
@@ -233,7 +231,6 @@ impl XWaylandState {
             .and_then(super::super::xembed_tray::XEmbedTray::try_event)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn invoke_xembed(
         &self,
         command: crate::xembed_tray_protocol::XEmbedTrayCommand,
@@ -244,7 +241,6 @@ impl XWaylandState {
             .is_some_and(|tray| tray.invoke(command))
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn request_xembed_replay(&self) {
         if let Some(tray) = self
             .active
@@ -404,7 +400,6 @@ pub(super) fn publish_settings(
         ),
         ("Xft/DPI".to_owned(), XSettingValue::Integer(xft_dpi)),
     ];
-    #[cfg(feature = "flutter")]
     if crate::xcursor_sentinel::is_active() {
         settings.push((
             "Gtk/CursorThemeName".to_owned(),
@@ -414,23 +409,131 @@ pub(super) fn publish_settings(
     xwm.set_xsettings(settings.into_iter())
 }
 
+/// Idle timeout before the `denial-x11-resources` worker exits so steady-state
+/// sessions do not keep a thread parked for rare DPI changes.
+const RESOURCE_DPI_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Qt's and Xlib's X11 clients take their DPI from `Xft.dpi` in the root
 /// window's RESOURCE_MANAGER, not from XSETTINGS, so it carries the same DPI.
-/// Written from a thread of its own: Xwayland may be waiting on this
-/// compositor while the connection is made.
-fn publish_resource_dpi(display_number: u32, dpi: u32) {
-    let spawned = std::thread::Builder::new()
-        .name("denial-x11-resources".into())
-        .spawn(move || {
-            if let Err(error) = set_resource_dpi(display_number, dpi) {
-                warn!(
-                    %error,
-                    display_number, "could not publish Xft.dpi to X11 resources"
-                );
+/// A single coalescing worker serializes updates so rapid scale changes never
+/// race on RESOURCE_MANAGER or spawn unbounded OS threads, and exits after
+/// inactivity so it uses zero threads at rest.
+#[derive(Default)]
+struct ResourceDpiSlot {
+    pending: Option<(u32, u32)>,
+    running: bool,
+    closed: bool,
+}
+
+impl ResourceDpiSlot {
+    fn queue(&mut self, display_number: u32, dpi: u32) {
+        self.pending = Some((display_number, dpi));
+    }
+
+    fn take(&mut self) -> Option<(u32, u32)> {
+        self.pending.take()
+    }
+}
+
+#[derive(Default)]
+struct ResourceDpiPublisher {
+    shared: Arc<(Mutex<ResourceDpiSlot>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ResourceDpiPublisher {
+    fn publish(&mut self, display_number: u32, dpi: u32) {
+        let should_spawn = {
+            let (lock, cvar) = &*self.shared;
+            let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.queue(display_number, dpi);
+            if slot.running {
+                cvar.notify_one();
+                false
+            } else {
+                slot.running = true;
+                true
             }
-        });
-    if let Err(error) = spawned {
-        warn!(%error, "could not start the X11 resources thread");
+        };
+        if !should_spawn {
+            return;
+        }
+        // Reap any previous idle worker that already exited before spawning its
+        // replacement so two workers never overlap on RESOURCE_MANAGER.
+        if let Some(previous) = self.worker.take() {
+            let _ = previous.join();
+        }
+        let shared = Arc::clone(&self.shared);
+        match std::thread::Builder::new()
+            .name("denial-x11-resources".into())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                loop {
+                    let task = {
+                        let mut slot = lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut deadline = None;
+                        loop {
+                            if let Some(task) = slot.take() {
+                                break Some(task);
+                            }
+                            if slot.closed {
+                                slot.running = false;
+                                break None;
+                            }
+                            let until = *deadline
+                                .get_or_insert_with(|| Instant::now() + RESOURCE_DPI_IDLE_TIMEOUT);
+                            let Some(remaining) = until.checked_duration_since(Instant::now())
+                            else {
+                                slot.running = false;
+                                break None;
+                            };
+                            let (guard, timeout) = cvar
+                                .wait_timeout(slot, remaining)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            slot = guard;
+                            if timeout.timed_out() && slot.pending.is_none() {
+                                slot.running = false;
+                                break None;
+                            }
+                        }
+                    };
+                    let Some(task) = task else {
+                        break;
+                    };
+                    if let Err(error) = set_resource_dpi(task.0, task.1) {
+                        warn!(
+                            %error,
+                            display_number = task.0,
+                            "could not publish Xft.dpi to X11 resources"
+                        );
+                    }
+                }
+            }) {
+            Ok(handle) => self.worker = Some(handle),
+            Err(error) => {
+                let (lock, _) = &*self.shared;
+                let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.running = false;
+                warn!(%error, "could not start the X11 resources thread");
+            }
+        }
+    }
+}
+
+impl Drop for ResourceDpiPublisher {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.closed = true;
+            slot.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -503,12 +606,13 @@ impl super::WaylandFrontend {
         let app_scale_120 = active.app_scale_120();
         if let Some(xwm) = active.xwm.as_mut() {
             publish_settings(xwm, app_scale_120, self.settings.cursor_size())?;
-            publish_resource_dpi(active.display, dpi(app_scale_120));
+            active
+                .resource_dpi
+                .publish(active.display, dpi(app_scale_120));
         }
         Ok(true)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn publish_xwayland_settings(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let cursor_size = self.settings.cursor_size();
         if let Some(active) = self.xwayland.active.as_mut() {
@@ -516,7 +620,9 @@ impl super::WaylandFrontend {
             let app_scale_120 = active.app_scale_120();
             if let Some(xwm) = active.xwm.as_mut() {
                 publish_settings(xwm, app_scale_120, cursor_size)?;
-                publish_resource_dpi(active.display, dpi(app_scale_120));
+                active
+                    .resource_dpi
+                    .publish(active.display, dpi(app_scale_120));
             }
         }
         Ok(())
@@ -556,7 +662,6 @@ fn spawn_server(
     // Xwayland starts through this program, which clears the signal mask
     // calloop set in the thread Smithay forks from.
     environment.extend(crate::xwayland_exec::environment()?);
-    #[cfg(feature = "flutter")]
     if let Some(cursor_environment) = crate::xcursor_sentinel::environment() {
         environment.extend(
             cursor_environment
@@ -616,14 +721,14 @@ fn spawn_server(
                 {
                     error!(%error, "could not publish Xwayland settings");
                 }
-                publish_resource_dpi(active.display, dpi(active.app_scale_120()));
+                let initial_dpi = dpi(active.app_scale_120());
+                active.resource_dpi.publish(active.display, initial_dpi);
                 active.xwm = Some(xwm);
                 if let Some((shapes, source)) = start_frame_input(&xwm_loop_handle, active.display)
                 {
                     active.frame_input = Some(shapes);
                     active.frame_input_source = Some(source);
                 }
-                #[cfg(feature = "flutter")]
                 match super::super::xembed_tray::XEmbedTray::start(OsString::from(format!(
                     ":{}",
                     active.display
@@ -709,6 +814,7 @@ fn restart_xwayland_attempt(state: &mut RuntimeState, attempt: u32) {
             active.client = client;
             active.display = display_number;
             active.started = Instant::now();
+            active.last_configure_geometry.clear();
             warn!(display = %format_args!(":{display_number}"), "restarted Xwayland");
         }
         // The old server may still hold the display's sockets while it exits,
@@ -856,7 +962,6 @@ fn initial_managed_x11_geometry(
     centered_transient_geometry(requested.size, anchor, output)
 }
 
-#[cfg(any(feature = "flutter", test))]
 fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redirect: bool) {
     if window_for_x11(state, &surface).is_some() {
         return;
@@ -905,12 +1010,17 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                 .unwrap_or(frontend.desktop_bounds);
             let initial =
                 initial_managed_x11_geometry(geometry, output, transient_parent.unwrap_or(output));
+            let placed = frontend
+                .window_rule(&window)
+                .and_then(|rule| frontend.rule_geometry(&rule, initial));
             let identity = WindowIdentity::x11(&surface.class());
             let restored = identity.and_then(|identity| {
-                (transient_parent.is_none() && !frontend.window_layout_manages_geometry())
-                    .then(|| frontend.restored_placement_for_identity(&identity, output))
-                    .flatten()
-                    .map(|restored| (identity, restored))
+                (transient_parent.is_none()
+                    && placed.is_none()
+                    && !frontend.window_layout_manages_geometry())
+                .then(|| frontend.restored_placement_for_identity(&identity, output))
+                .flatten()
+                .map(|restored| (identity, restored))
             });
             match restored {
                 Some((identity, mut restored)) => {
@@ -924,17 +1034,14 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                         restored.geometry =
                             clamp_window_geometry(restored.geometry, output.logical_geometry);
                     }
-                    #[cfg(feature = "flutter")]
                     let target = frontend.apply_restored_window_state(
                         &window,
                         restored.geometry,
                         restored.state,
                     );
-                    #[cfg(not(feature = "flutter"))]
-                    let target = restored.geometry;
                     (target, Some((identity, restored)))
                 }
-                None => (initial, None),
+                None => (placed.unwrap_or(initial), None),
             }
         };
         // Override-redirect surfaces are client-owned popups. Mapping one may
@@ -983,19 +1090,15 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
         state
             .frontend_mut()
             .set_window_geometry_target(&window, configured);
-        #[cfg(feature = "flutter")]
         import_x11_above(state.frontend_mut(), &surface);
+        let opened_away = assign_x11_by_rule(state.frontend_mut(), &window);
         state.frontend_mut().reconcile_window_layout(&window);
-        #[cfg(feature = "flutter")]
         state.frontend_mut().configure_mobile_window(&window);
-        #[cfg(feature = "flutter")]
         if let Some((_, restored)) = restored_record {
             queue_restored_window_state(state, &window, restored, configured);
         }
         import_x11_client_state(state, &window, &surface);
-    }
 
-    if !override_redirect {
         let keyboard = state
             .frontend()
             .seat
@@ -1007,7 +1110,6 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
             Some(KeyboardFocusTarget::X11(surface.clone())),
             SERIAL_COUNTER.next_serial(),
         );
-        #[cfg(feature = "flutter")]
         if let Some(window_id) = state.wayland.as_ref().and_then(|frontend| {
             surface
                 .wl_surface()
@@ -1017,6 +1119,10 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                 .window_events
                 .pending
                 .push(PendingWindowEvent::Activated(window_id));
+        }
+        // Last: a window opened on a hidden workspace gives the focus back.
+        if let Some(opened) = opened_away {
+            super::window_rules::settle(state, opened);
         }
     }
     state.scene_sync.mark_dirty();
@@ -1031,7 +1137,6 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
 
 /// A client's own `_NET_WM_STATE_ABOVE` request pins or unpins its window
 /// like the user's shortcut, without taking focus.
-#[cfg(feature = "flutter")]
 fn set_x11_above(state: &mut RuntimeState, surface: &X11Surface, above: bool) {
     if surface.is_override_redirect() {
         return;
@@ -1089,7 +1194,6 @@ fn import_x11_client_state(state: &mut RuntimeState, window: &Window, surface: &
 /// Pins a window that asked to stay above before it was shown, once it has
 /// its window id. Runs before the window's layout reconcile, which then
 /// floats it. Only ever pins: a pin the window already holds stays.
-#[cfg(feature = "flutter")]
 fn import_x11_above(frontend: &mut super::WaylandFrontend, surface: &X11Surface) {
     if surface.is_override_redirect() || !surface.is_above() {
         return;
@@ -1103,6 +1207,15 @@ fn import_x11_above(frontend: &mut super::WaylandFrontend, surface: &X11Surface)
             .ensure(super::WindowId::new(window_id))
             .pinned = true;
     }
+}
+
+/// Gives an X11 window what its rule says, once it has its window id.
+fn assign_x11_by_rule(
+    frontend: &mut super::WaylandFrontend,
+    window: &Window,
+) -> Option<super::window_rules::OpenedAway> {
+    let rule = frontend.window_rule(window)?;
+    frontend.assign_by_rule(window, &rule)
 }
 
 fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
@@ -1120,7 +1233,6 @@ fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
     );
     let next_focus = {
         let frontend = state.frontend_mut();
-        #[cfg(feature = "flutter")]
         frontend.invalidate_window_input_routes(&window);
         let was_layout_managed = frontend.window_is_layout_managed(&window);
         frontend.remove_window_from_layout(&window, true);
@@ -1129,7 +1241,6 @@ fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
         }
         if let Some(root) = frontend.window_root_surface(&window) {
             frontend.remove_foreign_toplevel(&root);
-            #[cfg(feature = "flutter")]
             frontend.remove_window_output_membership(&root);
         }
         frontend.space.unmap_elem(&window);
@@ -1160,7 +1271,6 @@ fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
         warn!(%error, window = surface.window_id(), "could not unmap X11 window");
     }
     if was_focused {
-        #[cfg(feature = "flutter")]
         let next_window_id = next_focus.as_ref().and_then(|focus| {
             let root = focus.wl_surface()?;
             state
@@ -1169,7 +1279,6 @@ fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
                 .and_then(|frontend| frontend.surface_id(&root))
         });
         request_keyboard_focus(state, &keyboard, next_focus, SERIAL_COUNTER.next_serial());
-        #[cfg(feature = "flutter")]
         if let Some(window_id) = next_window_id {
             state
                 .window_events
@@ -1201,6 +1310,7 @@ impl XWaylandShellHandler for RuntimeState {
                 .find(|window| window.x11_surface() == Some(&surface))
                 .cloned()
         };
+        let mut opened_away = None;
         if let Some(window) = mapped_window.as_ref() {
             // Xwayland may map the X11 window before its wl_surface becomes
             // associated. The initial map cannot index a root surface in that
@@ -1209,13 +1319,13 @@ impl XWaylandShellHandler for RuntimeState {
             if !surface.is_override_redirect() {
                 frontend.announce_foreign_toplevel(window);
             }
-            #[cfg(feature = "flutter")]
             import_x11_above(frontend, &surface);
+            if !surface.is_override_redirect() {
+                opened_away = assign_x11_by_rule(frontend, window);
+            }
             frontend.reconcile_window_layout(window);
-            #[cfg(feature = "flutter")]
             frontend.configure_mobile_window(window);
         }
-        #[cfg(feature = "flutter")]
         let focused = matches!(
             frontend
                 .seat
@@ -1233,14 +1343,14 @@ impl XWaylandShellHandler for RuntimeState {
         {
             import_x11_client_state(self, window, &surface);
         }
-        #[cfg(feature = "flutter")]
         if focused {
             self.window_events
                 .pending
                 .push(PendingWindowEvent::Activated(stable_id));
         }
-        #[cfg(not(feature = "flutter"))]
-        let _ = stable_id;
+        if let Some(opened) = opened_away {
+            super::window_rules::settle(self, opened);
+        }
         self.scene_sync.mark_dirty();
     }
 }
@@ -1294,8 +1404,11 @@ impl XwmHandler for RuntimeState {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(shapes) = self.frontend_mut().xwayland.frame_input() {
-            shapes.forget(window.window_id());
+        if let Some(active) = self.frontend_mut().xwayland.active.as_mut() {
+            active.last_configure_geometry.remove(&window.window_id());
+            if let Some(shapes) = active.frame_input.as_mut() {
+                shapes.forget(window.window_id());
+            }
         }
         // Mapped again, it is followed afresh and reported only if it lets
         // clicks through then.
@@ -1304,8 +1417,11 @@ impl XwmHandler for RuntimeState {
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(shapes) = self.frontend_mut().xwayland.frame_input() {
-            shapes.forget(window.window_id());
+        if let Some(active) = self.frontend_mut().xwayland.active.as_mut() {
+            active.last_configure_geometry.remove(&window.window_id());
+            if let Some(shapes) = active.frame_input.as_mut() {
+                shapes.forget(window.window_id());
+            }
         }
         unmap_x11_window(self, &window);
         if let Some(root) = root_surface_for_x11(&window) {
@@ -1324,12 +1440,9 @@ impl XwmHandler for RuntimeState {
         _reorder: Option<Reorder>,
     ) {
         let element = window_for_x11(self, &window);
-        #[cfg(feature = "flutter")]
         let geometry_authoritative = element
             .as_ref()
             .is_some_and(|element| self.frontend().window_geometry_authoritative(element));
-        #[cfg(not(feature = "flutter"))]
-        let geometry_authoritative = false;
         let mut geometry = element.as_ref().map_or_else(
             || window.last_configure(),
             |element| self.frontend().window_geometry_target(element),
@@ -1385,7 +1498,16 @@ impl XwmHandler for RuntimeState {
             return;
         };
         let frontend = self.frontend_mut();
+        let previous_location = frontend.space.element_location(&element);
+        let previous_geometry = frontend
+            .xwayland
+            .active
+            .as_mut()
+            .and_then(|active| active.last_configure_geometry.insert(window.window_id(), geometry));
         if window.is_override_redirect() {
+            if previous_location == Some(geometry.loc) && previous_geometry == Some(geometry) {
+                return;
+            }
             // Override-redirect geometry belongs to the client. Menus, combo
             // boxes and other popup surfaces must follow it exactly.
             frontend
@@ -1398,7 +1520,14 @@ impl XwmHandler for RuntimeState {
             // or by a stale pre-grab coordinate. Managed placement is always
             // owned by the compositor.
             let target = frontend.window_geometry_target(&element);
-            frontend.space.relocate_element(&element, target.loc);
+            if previous_location == Some(target.loc)
+                && (previous_geometry == Some(geometry) || geometry == target)
+            {
+                return;
+            }
+            if previous_location != Some(target.loc) {
+                frontend.space.relocate_element(&element, target.loc);
+            }
         }
         frontend.update_window_output_membership(&element);
         frontend.refresh_image_copy_constraints_if_changed();
@@ -1406,20 +1535,56 @@ impl XwmHandler for RuntimeState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
-        if let Some(element) = window_for_x11(self, &window) {
+        if !x11_property_affects_scene(property) {
+            return;
+        }
+        let Some(element) = window_for_x11(self, &window) else {
+            return;
+        };
+        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
             self.frontend_mut().update_foreign_toplevel(&element);
         }
-        if matches!(
-            property,
-            WmWindowProperty::NormalHints
-                | WmWindowProperty::TransientFor
-                | WmWindowProperty::WindowType
-                | WmWindowProperty::MotifHints
-        ) && let Some(element) = window_for_x11(self, &window)
-        {
-            self.frontend_mut().reconcile_window_layout(&element);
+        if matches!(property, WmWindowProperty::Hints) {
+            let urgent = window.hints().is_some_and(|hints| hints.urgent);
+            if urgent && self.frontend_mut().set_wants_attention(&element, true) {
+                self.scene_sync.mark_dirty();
+            }
+            return;
         }
-        self.scene_sync.mark_dirty();
+        if x11_property_affects_layout(property) {
+            self.frontend_mut().reconcile_window_layout(&element);
+            self.scene_sync.mark_dirty();
+            return;
+        }
+        let window_id = {
+            let frontend = self.frontend();
+            frontend
+                .window_root_surface(&element)
+                .and_then(|root| frontend.surface_id(&root))
+        };
+        if let Some(window_id) = window_id {
+            self.scene_sync.mark_window_dirty(window_id);
+        } else {
+            self.scene_sync.mark_dirty();
+        }
+    }
+
+    fn demands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(element) = window_for_x11(self, &window)
+            && self.frontend_mut().set_wants_attention(&element, true)
+        {
+            let _ = window.set_demands_attention(true);
+            self.scene_sync.mark_dirty();
+        }
+    }
+
+    fn undemands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(element) = window_for_x11(self, &window)
+            && self.frontend_mut().set_wants_attention(&element, false)
+        {
+            let _ = window.set_demands_attention(false);
+            self.scene_sync.mark_dirty();
+        }
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -1459,24 +1624,20 @@ impl XwmHandler for RuntimeState {
     }
 
     fn above_request(&mut self, _xwm: XwmId, _window: X11Surface) {
-        #[cfg(feature = "flutter")]
         set_x11_above(self, &_window, true);
     }
 
     fn unabove_request(&mut self, _xwm: XwmId, _window: X11Surface) {
-        #[cfg(feature = "flutter")]
         set_x11_above(self, &_window, false);
     }
 
     fn minimize_request(&mut self, _xwm: XwmId, _window: X11Surface) {
-        #[cfg(feature = "flutter")]
         if let Some(window) = window_for_x11(self, &_window) {
             apply_managed_minimize(self, &window, true);
         }
     }
 
     fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        #[cfg(feature = "flutter")]
         if let Some(window) = window_for_x11(self, &window) {
             apply_managed_minimize(self, &window, false);
         }
@@ -1509,7 +1670,6 @@ impl XwmHandler for RuntimeState {
             return;
         };
         let geometry = self.frontend().window_geometry_target(&element);
-        #[cfg(feature = "flutter")]
         queue_window_placement(
             self,
             &element,
@@ -1568,7 +1728,6 @@ impl XwmHandler for RuntimeState {
         // Flutter follows a native move through a retained paint translation
         // that is enabled only by this begin packet. Without it, every update
         // during the grab stays invisible until the end packet commits.
-        #[cfg(feature = "flutter")]
         {
             let geometry = self.frontend().window_geometry_target(&element);
             queue_window_placement(
@@ -1611,7 +1770,6 @@ impl XwmHandler for RuntimeState {
     }
 
     fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return false;
         }
@@ -1640,7 +1798,6 @@ impl XwmHandler for RuntimeState {
         mime_type: String,
         fd: OwnedFd,
     ) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return;
         }
@@ -1661,7 +1818,6 @@ impl XwmHandler for RuntimeState {
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return;
         }
@@ -1683,7 +1839,6 @@ impl XwmHandler for RuntimeState {
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return;
         }
@@ -1720,7 +1875,6 @@ impl XwmHandler for RuntimeState {
         if let Some(source) = active.frame_input_source.take() {
             active.loop_handle.remove(source);
         }
-        #[cfg(feature = "flutter")]
         {
             active.xembed_tray = None;
         }
@@ -1743,9 +1897,36 @@ impl XwmHandler for RuntimeState {
     }
 }
 
+const fn x11_property_affects_layout(property: WmWindowProperty) -> bool {
+    matches!(
+        property,
+        WmWindowProperty::NormalHints
+            | WmWindowProperty::TransientFor
+            | WmWindowProperty::WindowType
+            | WmWindowProperty::MotifHints
+    )
+}
+
+const fn x11_property_affects_scene(property: WmWindowProperty) -> bool {
+    matches!(
+        property,
+        WmWindowProperty::Title
+            | WmWindowProperty::Class
+            | WmWindowProperty::Hints
+            | WmWindowProperty::NormalHints
+            | WmWindowProperty::TransientFor
+            | WmWindowProperty::WindowType
+            | WmWindowProperty::MotifHints
+            | WmWindowProperty::Opacity
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{initial_map_activates, with_resource_dpi};
+    use super::{
+        ResourceDpiSlot, WmWindowProperty, initial_map_activates, with_resource_dpi,
+        x11_property_affects_scene,
+    };
 
     #[test]
     fn resource_dpi_replaces_its_line_and_keeps_the_others() {
@@ -1754,6 +1935,33 @@ mod tests {
             with_resource_dpi("Xcursor.size:\t32\nXft.dpi:\t96\n", 192),
             "Xcursor.size:\t32\nXft.dpi:\t192\n"
         );
+    }
+
+    #[test]
+    fn resource_dpi_slot_coalesces_rapid_updates_to_latest() {
+        let mut slot = ResourceDpiSlot::default();
+        slot.queue(0, 96);
+        slot.queue(0, 144);
+        slot.queue(0, 192);
+        assert_eq!(slot.take(), Some((0, 192)));
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn x11_property_filter_ignores_unexposed_atoms() {
+        assert!(x11_property_affects_scene(WmWindowProperty::Title));
+        assert!(x11_property_affects_scene(WmWindowProperty::Class));
+        assert!(x11_property_affects_scene(WmWindowProperty::Hints));
+        assert!(x11_property_affects_scene(WmWindowProperty::NormalHints));
+        assert!(x11_property_affects_scene(WmWindowProperty::TransientFor));
+        assert!(x11_property_affects_scene(WmWindowProperty::WindowType));
+        assert!(x11_property_affects_scene(WmWindowProperty::MotifHints));
+        assert!(x11_property_affects_scene(WmWindowProperty::Opacity));
+        assert!(!x11_property_affects_scene(WmWindowProperty::Protocols));
+        assert!(!x11_property_affects_scene(WmWindowProperty::StartupId));
+        assert!(!x11_property_affects_scene(WmWindowProperty::Pid));
+        assert!(!x11_property_affects_scene(WmWindowProperty::FrameExtents));
+        assert!(!x11_property_affects_scene(WmWindowProperty::Other(42)));
     }
 
     #[test]

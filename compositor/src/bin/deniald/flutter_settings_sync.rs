@@ -31,6 +31,13 @@ pub(super) fn synchronize_flutter_window_management(
             events.plugin_actions.queue(id, None);
         }
     }
+    if let Some(pages) = runtime.take_settings_pages() {
+        events.plugin_settings_pages = pages;
+    }
+    if let Some(rules) = runtime.take_window_rules() {
+        events.frontend_mut().set_window_rules(rules);
+    }
+    wayland_frontend::synchronize_shell_drops(runtime, events)?;
     if events.secure_session_locked() {
         events.plugin_actions.pending.clear();
         events.pending_shell_actions.clear();
@@ -105,7 +112,6 @@ pub(super) fn synchronize_flutter_window_management(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_settings(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -143,11 +149,13 @@ pub(super) fn synchronize_settings(
                 expected_revision,
                 document,
             } => {
-                let result = {
+                let (result, previous_prediction_languages) = {
                     let frontend = events.frontend_mut();
                     let previous_cursor_policy = frontend.settings.allow_client_cursor_surfaces();
                     let previous_cursor_size = frontend.settings.cursor_size();
                     let previous_apps_scale = frontend.settings.apps_scale();
+                    let previous_prediction_languages =
+                        frontend.settings.active_prediction_languages();
                     let result = frontend
                         .settings
                         .prepare_shell_update(expected_revision, &document)
@@ -166,8 +174,11 @@ pub(super) fn synchronize_settings(
                             warn!(%error, "could not update Xwayland settings");
                         }
                     }
-                    result
+                    (result, previous_prediction_languages)
                 };
+                if result.is_ok() {
+                    sync_text_prediction_languages(events, &previous_prediction_languages);
+                }
                 let (revision, document) = {
                     let frontend = events.frontend_mut();
                     if result.is_ok() {
@@ -513,7 +524,6 @@ pub(super) fn synchronize_settings(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn synchronize_external_settings(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -537,6 +547,7 @@ fn synchronize_external_settings(
         previous_cursor_policy,
         previous_cursor_size,
         previous_apps_scale,
+        previous_prediction_languages,
     ) = {
         let frontend = events.frontend();
         (
@@ -546,6 +557,7 @@ fn synchronize_external_settings(
             frontend.settings.allow_client_cursor_surfaces(),
             frontend.settings.cursor_size(),
             frontend.settings.apps_scale(),
+            frontend.settings.active_prediction_languages(),
         )
     };
     let next_keyboard = prepared.keyboard().clone();
@@ -640,9 +652,28 @@ fn synchronize_external_settings(
     if let Err(error) = notified {
         warn!(%error, "could not notify the embedded shell of externally edited settings");
     }
+    sync_text_prediction_languages(events, &previous_prediction_languages);
 }
 
-#[cfg(feature = "flutter")]
+fn sync_text_prediction_languages(events: &RuntimeState, previous: &[String]) {
+    let Some(service) = events.text_prediction.as_ref() else {
+        return;
+    };
+    let frontend = events.frontend();
+    let next = frontend.settings.active_prediction_languages();
+    if next == previous {
+        return;
+    }
+    let (xkb_layout, xkb_variant) = frontend
+        .settings
+        .keyboard()
+        .layouts
+        .get(frontend.active_keyboard_layout)
+        .map(|l| (l.layout.clone(), l.variant.clone()))
+        .unwrap_or_else(|| ("us".to_owned(), String::new()));
+    service.sync_languages(next, xkb_layout, xkb_variant);
+}
+
 fn rollback_external_native_settings(
     events: &mut RuntimeState,
     keyboard: &settings::KeyboardSettings,
@@ -667,7 +698,6 @@ fn rollback_external_native_settings(
     }
 }
 
-#[cfg(feature = "flutter")]
 fn publish_settings_document(events: &mut RuntimeState) -> Result<(), Box<dyn Error>> {
     let Some(publisher) = events.output_control.as_ref() else {
         return Ok(());
@@ -686,14 +716,12 @@ fn publish_settings_document(events: &mut RuntimeState) -> Result<(), Box<dyn Er
 
 /// Hands the lock screen's fingerprint switch to authentication: at start
 /// and after every settings revision.
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_fingerprint_unlock(events: &RuntimeState) {
     if let Some(authentication) = events.authentication.as_ref() {
         authentication.enable_fingerprint(events.frontend().settings.fingerprint_unlock());
     }
 }
 
-#[cfg(feature = "flutter")]
 fn synchronize_committed_theme(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -719,7 +747,6 @@ fn synchronize_committed_theme(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn write_settings_document(
     frontend: &mut wayland_frontend::WaylandFrontend,
     expected_revision: u64,
@@ -751,7 +778,6 @@ fn write_settings_document(
         .map_err(|error| OutputControlFailure::new("failed", error.to_string()))
 }
 
-#[cfg(feature = "flutter")]
 fn synchronize_control_settings(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -775,11 +801,16 @@ fn synchronize_control_settings(
                 expected_revision,
                 document,
             } => {
+                let previous_prediction_languages = events
+                    .frontend()
+                    .settings
+                    .active_prediction_languages();
                 let result =
                     write_settings_document(events.frontend_mut(), expected_revision, &document);
                 match result {
                     Ok((revision, document)) => {
                         events.input_device_capabilities_changed = true;
+                        sync_text_prediction_languages(events, &previous_prediction_languages);
                         if let Err(error) = runtime.send_settings_document_response(
                             0,
                             revision,
@@ -810,6 +841,9 @@ fn synchronize_control_settings(
                 expected_revision,
                 mouse,
             } => apply_control_mouse(events, expected_revision, mouse),
+            SettingsControlCommand::ReadPluginPages => {
+                Ok(json!({ "pages": events.plugin_settings_pages }))
+            }
             SettingsControlCommand::ReadShortcuts => control_shortcut_snapshot(events),
             SettingsControlCommand::ValidateShortcut {
                 shortcut,
@@ -860,17 +894,14 @@ fn synchronize_control_settings(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn control_failed(error: impl std::fmt::Display) -> OutputControlFailure {
     OutputControlFailure::new("failed", error.to_string())
 }
 
-#[cfg(feature = "flutter")]
 fn control_conflict(error: impl std::fmt::Display) -> OutputControlFailure {
     OutputControlFailure::new("conflict", error.to_string())
 }
 
-#[cfg(feature = "flutter")]
 fn control_keyboard_snapshot(
     events: &RuntimeState,
 ) -> Result<serde_json::Value, OutputControlFailure> {
@@ -890,7 +921,6 @@ fn control_keyboard_snapshot(
     }))
 }
 
-#[cfg(feature = "flutter")]
 fn control_input_snapshot(
     events: &RuntimeState,
 ) -> Result<serde_json::Value, OutputControlFailure> {
@@ -912,7 +942,6 @@ fn control_input_snapshot(
     }))
 }
 
-#[cfg(feature = "flutter")]
 fn apply_control_keyboard(
     events: &mut RuntimeState,
     expected_revision: u64,
@@ -934,7 +963,6 @@ fn apply_control_keyboard(
     control_keyboard_snapshot(events)
 }
 
-#[cfg(feature = "flutter")]
 fn apply_control_touchpad(
     events: &mut RuntimeState,
     expected_revision: u64,
@@ -956,7 +984,6 @@ fn apply_control_touchpad(
     control_input_snapshot(events)
 }
 
-#[cfg(feature = "flutter")]
 fn apply_control_mouse(
     events: &mut RuntimeState,
     expected_revision: u64,
@@ -978,7 +1005,6 @@ fn apply_control_mouse(
     control_input_snapshot(events)
 }
 
-#[cfg(feature = "flutter")]
 fn control_shortcut_snapshot(
     events: &RuntimeState,
 ) -> Result<serde_json::Value, OutputControlFailure> {
@@ -999,7 +1025,6 @@ fn control_shortcut_snapshot(
     }))
 }
 
-#[cfg(feature = "flutter")]
 fn control_shortcut_validation(
     events: &RuntimeState,
     shortcut: &native_shortcut::ShortcutBinding,
@@ -1029,7 +1054,6 @@ fn control_shortcut_validation(
     )
 }
 
-#[cfg(feature = "flutter")]
 fn apply_control_shortcut_update(
     events: &mut RuntimeState,
     prepared: Result<native_shortcut::PreparedShortcutUpdate, native_shortcut::ShortcutError>,
@@ -1045,7 +1069,6 @@ fn apply_control_shortcut_update(
     control_shortcut_snapshot(events)
 }
 
-#[cfg(feature = "flutter")]
 const fn shortcut_input_kind_name(kind: native_shortcut::ShortcutInputKind) -> &'static str {
     match kind {
         native_shortcut::ShortcutInputKind::Key => "key",
@@ -1053,7 +1076,6 @@ const fn shortcut_input_kind_name(kind: native_shortcut::ShortcutInputKind) -> &
     }
 }
 
-#[cfg(feature = "flutter")]
 const fn shortcut_input_category_name(
     category: native_shortcut::ShortcutInputCategory,
 ) -> &'static str {
@@ -1070,7 +1092,6 @@ const fn shortcut_input_category_name(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn apply_shortcut_update(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -1108,7 +1129,6 @@ pub(super) fn apply_shortcut_update(
     )
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn send_shortcut_settings(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &RuntimeState,
@@ -1127,7 +1147,6 @@ pub(super) fn send_shortcut_settings(
     )
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn send_keyboard_settings(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &RuntimeState,
@@ -1145,7 +1164,6 @@ pub(super) fn send_keyboard_settings(
     )
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn send_input_device_settings(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &RuntimeState,
@@ -1166,7 +1184,6 @@ pub(super) fn send_input_device_settings(
     )
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_system_bar_configuration(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -1182,7 +1199,6 @@ pub(super) fn synchronize_system_bar_configuration(
     events.scene_sync.mark_dirty();
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn send_flutter_window_event(
     runtime: &mut flutter_runtime::FlutterRuntime,
     event: PendingWindowEvent,
@@ -1196,7 +1212,6 @@ pub(super) fn send_flutter_window_event(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn apply_automatic_orientation(
     scanouts: &mut [Scanout],
     swapchain: &mut RenderSwapchains,
@@ -1246,14 +1261,12 @@ pub(super) fn apply_automatic_orientation(
 }
 
 /// Output geometry for the resident Flutter pools to adopt in place.
-#[cfg(feature = "flutter")]
 pub(super) struct ResidentGeometry {
     pub(super) outputs: Vec<ConnectedOutput>,
     pub(super) configuration: RuntimeOutputConfiguration,
     pub(super) transition: flutter_runtime::OutputGeometryTransition,
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn apply_resident_output_geometry(
     scanouts: &mut [Scanout],
     swapchain: &mut RenderSwapchains,
@@ -1279,9 +1292,7 @@ pub(super) fn apply_resident_output_geometry(
     let plans = atlas
         .render_outputs(&snapshot)
         .ok_or("resident reconfiguration produced invalid render projections")?;
-    let pools = swapchain
-        .outputs()
-        .ok_or("resident reconfiguration has no physical Flutter output pools")?;
+    let pools = swapchain.outputs();
     if plans.len() != pools.outputs.len()
         || plans.iter().any(|plan| {
             pools
@@ -1345,7 +1356,7 @@ pub(super) fn apply_resident_output_geometry(
         scanout.output = output;
         scanout.source_rect = source_rect;
     }
-    swapchain.set_desktop_size(atlas.pixel_size)?;
+    swapchain.set_desktop_size(atlas.pixel_size);
     let animation_started = flutter.output_rotation_animation_active();
     if !animation_started {
         synchronize_resident_flutter_geometry_state(events, &atlas);
@@ -1367,7 +1378,6 @@ pub(super) fn apply_resident_output_geometry(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_resident_flutter_geometry_state(
     events: &mut RuntimeState,
     atlas: &AtlasPlan,

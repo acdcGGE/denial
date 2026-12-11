@@ -1,21 +1,25 @@
 //! Optional fprintd verification, independent of the password conversation.
 //!
-//! Each scan owns a private system-bus connection and is pinned to one daemon
+//! Each scan uses the shared system-bus connection and is pinned to one daemon
 //! owner and one lock epoch. Neither Flutter nor an unsolicited bus signal can
-//! supply an authentication result. Dropping the connection also releases the
-//! claim if a daemon disappears or a method times out during cleanup.
+//! supply an authentication result. When a scan ends, the claimed reader is
+//! stopped and released on a helper thread before the next scan can claim it.
 
 use super::*;
 use denial_platform::wakeup::Wakeup;
 use futures_lite::{StreamExt, future};
 use std::cell::Cell;
 use tracing::debug;
-use zbus::blocking::{Connection, Proxy, connection::Builder};
+#[cfg(test)]
+use zbus::blocking::connection::Builder;
+use zbus::blocking::{Connection, Proxy, proxy::Builder as ProxyBuilder};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
 const SERVICE: &str = "net.reactivated.Fprint";
 const MANAGER: &str = "/net/reactivated/Fprint/Manager";
 const DEVICE_INTERFACE: &str = "net.reactivated.Fprint.Device";
+#[cfg(test)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 const WAKE_SETTLE_DELAY: Duration = Duration::ZERO;
@@ -71,25 +75,21 @@ impl FingerprintBackend for FprintBackend {
             let _ = releasing.join();
         }
         let result = (|| {
-            let connection = Builder::system()?.method_timeout(CALL_TIMEOUT).build()?;
+            let connection = denial_platform::bus::blocking_system()?;
             let result = verify_connection(&connection, armed, scanning, cancelled, changed);
-            // A separate connection per operation prevents old signals from
-            // crossing a retry and ensures any abandoned claim is released.
+            // Release any claimed reader on a helper thread so the next scan
+            // joins it before claiming again, while keeping the shared bus open.
             match result {
                 Ok((verification, Some(device))) => {
                     let releasing = thread::Builder::new()
                         .name("fingerprint-release".into())
                         .spawn(move || {
                             stop_and_release(&device);
-                            let _ = connection.close();
                         });
                     self.releasing = releasing.ok();
                     Ok(verification)
                 }
-                result => {
-                    let _ = connection.close();
-                    result.map(|(verification, _)| verification)
-                }
+                result => result.map(|(verification, _)| verification),
             }
         })();
         match result {
@@ -123,22 +123,22 @@ fn verify_connection(
     if cancelled() {
         return Ok((Verification::Cancelled, None));
     }
-    let manager = Proxy::new(
-        connection,
-        SERVICE,
-        MANAGER,
-        "net.reactivated.Fprint.Manager",
-    )?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination(SERVICE)?
+        .path(MANAGER)?
+        .interface("net.reactivated.Fprint.Manager")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
     // Activate fprintd before resolving its unique bus owner.
     let _: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
     let bus = zbus::blocking::fdo::DBusProxy::new(connection)?;
     let owner = bus.get_name_owner(SERVICE.try_into()?)?;
-    let manager = Proxy::new(
-        connection,
-        owner.clone(),
-        MANAGER,
-        "net.reactivated.Fprint.Manager",
-    )?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination(owner.clone())?
+        .path(MANAGER)?
+        .interface("net.reactivated.Fprint.Manager")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
     let devices: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
     for path in devices {
         if cancelled() {
@@ -306,7 +306,6 @@ pub(super) fn run_worker(
 ) {
     let mut previous_mode = None;
     let mut unavailable_attempts = 0u32;
-    lock_unpoisoned(&shared.state).fingerprint_sensor = sensor_rect();
     loop {
         let mode = {
             let mut state = lock_unpoisoned(&shared.state);
@@ -356,6 +355,9 @@ pub(super) fn run_worker(
             );
         }
         publish_scanning(shared, false);
+        if result != Verification::Cancelled || armed_at.get().is_some() {
+            lock_unpoisoned(&shared.state).fingerprint_tried = true;
+        }
         // Between scans the reader is not listening; the sensor mark shows
         // that until the next attempt arms it.
         publish_readiness(shared, false);
@@ -475,11 +477,15 @@ fn publish_scanning(shared: &SharedAuthentication, scanning: bool) {
     }
 }
 
-/// The under-display sensor as fractions of its panel, from the profile the
-/// fingerprint presentation also reads. Hosts without one get no location.
-fn sensor_rect() -> Option<[f64; 4]> {
+/// The under-display sensor: the output it sits under, when the profile
+/// names one, and where, as fractions of its panel in the panel's native
+/// orientation, from the profile the fingerprint presentation also reads.
+/// Hosts without one get no location.
+pub(crate) fn sensor_profile() -> Option<(Option<String>, [f64; 4])> {
     #[derive(serde::Deserialize)]
     struct Profile {
+        #[serde(default)]
+        output: Option<String>,
         panel_width: u32,
         panel_height: u32,
         x: u32,
@@ -504,12 +510,13 @@ fn sensor_rect() -> Option<[f64; 4]> {
             .checked_add(profile.height)
             .is_some_and(|bottom| bottom <= profile.panel_height))
     .then(|| {
-        [
+        let rect = [
             f64::from(profile.x) / panel_width,
             f64::from(profile.y) / panel_height,
             f64::from(profile.width) / panel_width,
             f64::from(profile.height) / panel_height,
-        ]
+        ];
+        (profile.output, rect)
     })
 }
 

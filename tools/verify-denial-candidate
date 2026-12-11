@@ -163,7 +163,7 @@ for package in "${packages[@]}"; do
       test "$package_filename" = \
         "denial-${package_version}-${architecture}.pkg.tar.zst"
       grep -Fxq \
-        'depend = denial-flutter-engine-abi=3.47.5.denial3' \
+        'depend = denial-flutter-engine-abi=3.47.5.denial4' \
         <<<"$package_info"
       bsdtar -tf "$package" \
         | grep -Fxq usr/bin/deniald
@@ -183,7 +183,7 @@ for package in "${packages[@]}"; do
       test "$package_filename" = \
         "denial-flutter-engine-${package_version}-${architecture}.pkg.tar.zst"
       grep -Fxq \
-        'provides = denial-flutter-engine-abi=3.47.5.denial3' \
+        'provides = denial-flutter-engine-abi=3.47.5.denial4' \
         <<<"$package_info"
       bsdtar -tf "$package" \
         | grep -Fxq \
@@ -203,16 +203,13 @@ for package in "${packages[@]}"; do
       plugin_manager_arch_package="$package"
       test "$package_filename" = \
         "denial-plugin-manager-${package_version}-${architecture}.pkg.tar.zst"
-      grep -Fxq 'depend = dart' <<<"$package_info"
       grep -Fxq "depend = denial=${denial_version}" \
         <<<"$package_info"
       bsdtar -tf "$package" | grep -Fxq usr/bin/denial-plugins
       bsdtar -tf "$package" \
         | grep -Fxq usr/lib/denial/plugin-build-kit/kit.json
-      if bsdtar -tf "$package" \
-          | grep -q '^usr/lib/denial/plugin-build-kit/flutter/bin/cache/dart-sdk/'; then
-        fail "Plugin Manager package embeds Dart: $package"
-      fi
+      bsdtar -tf "$package" \
+        | grep -Fxq usr/lib/denial/dart-sdk/bin/dart
       ;;
     *)
       fail "unexpected package name: $package_name"
@@ -255,7 +252,7 @@ test "$SOURCE_DATE_EPOCH" = "$(
     show -s --format=%ct "$GITHUB_SHA"
 )"
 grep -Fxq "build_identity=$BUILD_IDENTITY" "$provenance"
-test "$FLUTTER_ENGINE_ABI" = 3.47.5.denial3
+test "$FLUTTER_ENGINE_ABI" = 3.47.5.denial4
 test "$FLUTTER_ENGINE_SHA256" = "$(
   awk 'NR == 1 { print $1 }' \
     "prebuilt/flutter-engine/${engine_platform}-release/libflutter_engine.so.sha256"
@@ -395,7 +392,7 @@ for package in "${apk_packages[@]}"; do
       test "$(basename -- "$package")" = \
         "denial-flutter-engine-${apk_version}-r${PACKAGE_RELEASE}.apk"
       grep -Fxq \
-        'provides = denial-flutter-engine-abi-3.47.5.denial3' \
+        'provides = denial-flutter-engine-abi-3.47.5.denial4' \
         <<<"$package_info"
       ;;
     denial-plugin-manager)

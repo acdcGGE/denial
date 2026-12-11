@@ -1,6 +1,9 @@
 //! Workers the Flutter session starts and feeds into the event loop.
 
 use super::*;
+use orientation_sensor::Orientation;
+use smithay::reexports::calloop::channel::Channel;
+use system_sensor::{Reading, SensorHub, SensorWorker, SystemSensor};
 
 pub(super) fn start_notification_server(
     event_loop: &mut EventLoop<'_, RuntimeState>,
@@ -51,25 +54,70 @@ pub(super) fn start_notification_server(
     }
 }
 
-pub(super) fn start_orientation_sensor(
+/// steinerd's sensors, each following what uses it on one shared worker thread.
+#[derive(Default)]
+pub(super) struct Sensors {
+    pub(super) orientation: Option<SystemSensor>,
+    pub(super) light: Option<SystemSensor>,
+    pub(super) proximity: Option<SystemSensor>,
+    _worker: Option<SensorWorker>,
+}
+
+pub(super) fn start_sensors(
     event_loop: &mut EventLoop<'_, RuntimeState>,
-) -> Result<Option<orientation_sensor::OrientationSensor>, Box<dyn Error>> {
-    match orientation_sensor::OrientationSensor::start() {
-        Ok((sensor, source)) => {
-            event_loop
-                .handle()
-                .insert_source(source, |event, _, state: &mut RuntimeState| {
-                    if let ChannelEvent::Msg(orientation) = event {
-                        orientation.update_pending(&mut state.pending_orientation);
-                    }
-                })?;
-            Ok(Some(sensor))
-        }
+) -> Result<Sensors, Box<dyn Error>> {
+    let mut hub = match SensorHub::new() {
+        Ok(hub) => hub,
         Err(error) => {
-            warn!(%error, "could not start the orientation sensor worker");
-            Ok(None)
+            warn!(%error, "could not start the sensor worker");
+            return Ok(Sensors::default());
         }
-    }
+    };
+    let (orientation, orientation_source) = hub.register(true);
+    let (light, light_source) = hub.register(false);
+    let (proximity, proximity_source) = hub.register(false);
+    let worker = match hub.start() {
+        Ok(worker) => worker,
+        Err(error) => {
+            warn!(%error, "could not start the sensor worker");
+            return Ok(Sensors::default());
+        }
+    };
+    insert_sensor_source(
+        event_loop,
+        orientation_source,
+        |state, orientation: Orientation| {
+            orientation.update_pending(&mut state.pending_orientation);
+        },
+    )?;
+    insert_sensor_source(event_loop, light_source, |state, light| {
+        state.automatic_brightness.note(light);
+    })?;
+    insert_sensor_source(event_loop, proximity_source, |state, near| {
+        state.call_proximity.note(near);
+    })?;
+    Ok(Sensors {
+        orientation: Some(orientation),
+        light: Some(light),
+        proximity: Some(proximity),
+        _worker: Some(worker),
+    })
+}
+
+fn insert_sensor_source<R: Reading>(
+    event_loop: &mut EventLoop<'_, RuntimeState>,
+    source: Channel<R>,
+    note: impl Fn(&mut RuntimeState, R) + 'static,
+) -> Result<(), Box<dyn Error>> {
+    event_loop.handle().insert_source(
+        source,
+        move |event, _, state: &mut RuntimeState| {
+            if let ChannelEvent::Msg(reading) = event {
+                note(state, reading);
+            }
+        },
+    )?;
+    Ok(())
 }
 
 pub(super) fn start_text_prediction(

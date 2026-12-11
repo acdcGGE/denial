@@ -15,12 +15,64 @@ trait BrightnessProvider {
 /// Fade steps: about one per frame at 120 Hz.
 const FADE_STEP: Duration = Duration::from_millis(8);
 
+/// Steps of a fade that follows the light: slow enough for 60 Hz.
+const LIGHT_STEP: Duration = Duration::from_millis(16);
+/// Into the light the panel must be readable soon; into the dark it goes
+/// gently, and a passing shadow hardly moves it.
+const BRIGHTEN: Duration = Duration::from_millis(600);
+const DARKEN: Duration = Duration::from_millis(2500);
+/// No light takes the panel lower than this.
+const DARKEST: f64 = 0.01;
+
+/// How bright a panel is in which light, before the user has a say.
+const LIGHT_LEVELS: [(f64, f64); 7] = [
+    (0.0, 0.03),
+    (10.0, 0.10),
+    (50.0, 0.18),
+    (200.0, 0.32),
+    (1_000.0, 0.55),
+    (5_000.0, 0.85),
+    (10_000.0, 1.0),
+];
+
+/// A panel that follows the light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FollowedLight {
+    lux: f64,
+    /// How much brighter than [`LIGHT_LEVELS`] the user wants the panel.
+    preference: f64,
+}
+
+impl FollowedLight {
+    fn level(self) -> f64 {
+        (level_in_light(self.lux) * self.preference).clamp(DARKEST, 1.0)
+    }
+
+    /// The user chose `level` in this light.
+    fn prefer(&mut self, level: f64) {
+        self.preference = (level / level_in_light(self.lux)).clamp(0.2, 5.0);
+    }
+}
+
+/// Follows [`LIGHT_LEVELS`] between its points, by the ratio of the light as
+/// the eye does.
+fn level_in_light(lux: f64) -> f64 {
+    let above = LIGHT_LEVELS.partition_point(|(point, _)| *point <= lux);
+    let (low, from) = LIGHT_LEVELS[above.saturating_sub(1)];
+    let Some(&(high, to)) = LIGHT_LEVELS.get(above) else {
+        return from;
+    };
+    let t = (lux.ln_1p() - low.ln_1p()) / (high.ln_1p() - low.ln_1p());
+    perceptual_mix(from, to, t)
+}
+
 struct BrightnessProviders {
     providers: Vec<Box<dyn BrightnessProvider>>,
     desired: HashMap<String, f64>,
     failure_latched: HashMap<String, bool>,
     /// The level a dim left, until the restore or the user's next change.
     dimmed: HashMap<String, f64>,
+    light: HashMap<String, FollowedLight>,
 }
 
 impl BrightnessProviders {
@@ -29,12 +81,21 @@ impl BrightnessProviders {
         let mut failures = Vec::new();
 
         match BacklightWorker::start() {
-            Ok(provider) => providers.push(Box::new(provider)),
-            Err(error) => failures.push(format!("kernel backlight: {error}")),
-        }
-        match DdcWorker::start() {
-            Ok(provider) => providers.push(Box::new(provider)),
-            Err(error) => failures.push(format!("DDC/CI: {error}")),
+            Ok(provider) => {
+                providers.push(Box::new(provider));
+                // Defer libddcutil until an output is not controlled by a
+                // kernel backlight: ddca_init2 spawns libddcutil's 2 Hz
+                // sleep_watch_thread unconditionally, so phones and laptops
+                // without external monitors avoid loading it at all.
+                providers.push(Box::new(DdcWorker::lazy()));
+            }
+            Err(error) => {
+                failures.push(format!("kernel backlight: {error}"));
+                match DdcWorker::start() {
+                    Ok(provider) => providers.push(Box::new(provider)),
+                    Err(ddc_error) => failures.push(format!("DDC/CI: {ddc_error}")),
+                }
+            }
         }
 
         if providers.is_empty() {
@@ -48,6 +109,7 @@ impl BrightnessProviders {
             desired: HashMap::new(),
             failure_latched: HashMap::new(),
             dimmed: HashMap::new(),
+            light: HashMap::new(),
         })
     }
 
@@ -117,6 +179,7 @@ impl BrightnessProviders {
             let _ = events.try_send(SystemControlEvent::BrightnessLevel {
                 monitor_id,
                 level: actual,
+                automatic: false,
             });
             return;
         };
@@ -130,6 +193,7 @@ impl BrightnessProviders {
         let _ = events.try_send(SystemControlEvent::BrightnessLevel {
             monitor_id,
             level: target,
+            automatic: false,
         });
         if let Err(error) = provider.set(connector, target) {
             self.log_failure_once(
@@ -139,12 +203,108 @@ impl BrightnessProviders {
             let _ = events.try_send(SystemControlEvent::BrightnessLevel {
                 monitor_id,
                 level: actual,
+                automatic: false,
             });
             self.desired.insert(connector.to_owned(), actual);
             return;
         }
         self.desired.insert(connector.to_owned(), target);
         self.failure_latched.insert(connector.to_owned(), false);
+        if let Some(light) = self.light.get_mut(connector) {
+            light.prefer(target);
+        }
+    }
+
+    /// Fades the panel to the level its light asks for. Newer light turns the
+    /// fade, and the user's own change ends it. False on Stop.
+    fn follow_light(
+        &mut self,
+        connector: &str,
+        monitor_id: i64,
+        lux: Option<f64>,
+        commands: &Receiver<BrightnessCommand>,
+        deferred: &mut VecDeque<BrightnessCommand>,
+        events: &SystemControlEventSender,
+    ) -> bool {
+        let Some(mut lux) = lux else {
+            self.light.remove(connector);
+            return true;
+        };
+        let Some(index) = self
+            .providers
+            .iter_mut()
+            .position(|provider| provider.controls(connector))
+        else {
+            return true;
+        };
+        'light: loop {
+            let light = self
+                .light
+                .entry(connector.to_owned())
+                .or_insert(FollowedLight {
+                    lux,
+                    preference: 1.0,
+                });
+            light.lux = lux;
+            let to = light.level();
+            if let Some(kept) = self.dimmed.get_mut(connector) {
+                *kept = to;
+                return true;
+            }
+            let Ok(from) = self.providers[index].read(connector) else {
+                return true;
+            };
+            let duration = if to > from { BRIGHTEN } else { DARKEN };
+            let start = Instant::now();
+            loop {
+                let progress = (start.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
+                let level = perceptual_mix(from, to, ease_in_out_cubic(progress));
+                if let Err(error) = self.providers[index].set(connector, level) {
+                    self.log_failure_once(
+                        connector,
+                        &format!("following the light failed: {error}"),
+                    );
+                    return true;
+                }
+                if progress >= 1.0 {
+                    self.desired.insert(connector.to_owned(), to);
+                    let _ = events.try_send(SystemControlEvent::BrightnessLevel {
+                        monitor_id,
+                        level: to,
+                        automatic: true,
+                    });
+                    return true;
+                }
+                match commands.recv_timeout(LIGHT_STEP) {
+                    Ok(BrightnessCommand::Light {
+                        connector: next,
+                        lux: Some(newer),
+                        ..
+                    }) if next == connector => {
+                        lux = newer;
+                        continue 'light;
+                    }
+                    Ok(BrightnessCommand::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                        return false;
+                    }
+                    Ok(command) => {
+                        self.desired.insert(connector.to_owned(), level);
+                        // A read leaves the fade unfinished: it goes on after.
+                        let read = matches!(command, BrightnessCommand::Read { .. });
+                        deferred.push_back(command);
+                        if read {
+                            deferred.push_back(BrightnessCommand::Light {
+                                connector: connector.to_owned(),
+                                monitor_id,
+                                lux: Some(lux),
+                            });
+                        }
+                        return true;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
     }
 
     /// Runs a fade to its end, taking a newer fade of the same output on
@@ -239,6 +399,7 @@ struct BacklightDevice {
 struct BacklightWorker {
     connection: zbus::blocking::Connection,
     displays: HashMap<String, BacklightDevice>,
+    cached_file: Option<(PathBuf, fs::File)>,
 }
 
 impl BacklightWorker {
@@ -248,6 +409,7 @@ impl BacklightWorker {
         let mut worker = Self {
             connection,
             displays: HashMap::new(),
+            cached_file: None,
         };
         worker.refresh_displays();
         info!(
@@ -258,6 +420,7 @@ impl BacklightWorker {
     }
 
     fn refresh_displays(&mut self) {
+        self.cached_file = None;
         self.displays = discover_backlights(
             Path::new("/sys/class/backlight"),
             Path::new("/sys/class/drm"),
@@ -306,17 +469,22 @@ impl BrightnessProvider for BacklightWorker {
         // A seatd session may already have access through a udev rule or run
         // as root without logind. Use that existing permission; otherwise let
         // logind authorize the request for the active session as before.
-        match write_backlight_value(&path, value) {
+        match write_backlight_cached(&mut self.cached_file, &path, value) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(format!("kernel backlight write failed: {error}")),
         }
-        let proxy = zbus::blocking::Proxy::new(
+        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(
             &self.connection,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
         )
+        .destination("org.freedesktop.login1")
+        .and_then(|builder| builder.path("/org/freedesktop/login1/session/auto"))
+        .and_then(|builder| builder.interface("org.freedesktop.login1.Session"))
+        .and_then(|builder| {
+            builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+        })
         .map_err(|error| format!("could not open the logind session: {error}"))?;
         let _: () = proxy
             .call("SetBrightness", &("backlight", name.as_str(), value))
@@ -346,6 +514,37 @@ fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)
 }
 
+fn open_backlight_file(path: &Path) -> io::Result<fs::File> {
+    // Never create a replacement if the kernel device disappeared.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("brightness"))
+}
+
+fn write_backlight_cached(
+    cached_file: &mut Option<(PathBuf, fs::File)>,
+    path: &Path,
+    value: u32,
+) -> io::Result<()> {
+    if let Some((cached_path, file)) = cached_file.as_mut() {
+        if cached_path == path
+            && io::Seek::seek(file, io::SeekFrom::Start(0))
+                .and_then(|_| write_backlight_attribute(file, value))
+                .is_ok()
+        {
+            return Ok(());
+        }
+        // Path changed or the cached descriptor failed (for example after a
+        // device reset or rebind); close it and reopen below.
+        *cached_file = None;
+    }
+    let mut file = open_backlight_file(path)?;
+    write_backlight_attribute(&mut file, value)?;
+    *cached_file = Some((path.to_path_buf(), file));
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_backlight_value(path: &Path, value: u32) -> io::Result<()> {
     // Never create a replacement if the kernel device disappeared.
     let mut attribute = fs::OpenOptions::new()
@@ -470,6 +669,17 @@ fn discover_backlights(backlight_root: &Path, drm_root: &Path) -> HashMap<String
         displays.insert(connector.clone(), (*selected).clone());
     }
     displays
+}
+
+/// Reads the current raw kernel backlight code for an internal connector, if one
+/// is unambiguously attached.
+pub fn read_backlight_raw(connector: &str) -> Option<u32> {
+    let displays = discover_backlights(
+        Path::new("/sys/class/backlight"),
+        Path::new("/sys/class/drm"),
+    );
+    let device = displays.get(connector)?;
+    read_u32(&device.path.join("brightness")).ok()
 }
 
 type DdcDisplayRef = *mut c_void;
@@ -746,12 +956,12 @@ fn connector_for_stable_display(
     matches.next().is_none().then(|| connector.name.clone())
 }
 
-struct DdcWorker {
+struct DdcActive {
     api: DdcApi,
     displays: HashMap<String, DdcDisplayRef>,
 }
 
-impl DdcWorker {
+impl DdcActive {
     fn start() -> Result<Self, String> {
         let api = DdcApi::load()?;
         // DDCA_SYSLOG_NEVER=0 and DISABLE_CONFIG_FILE=1 keep this embedded
@@ -764,18 +974,18 @@ impl DdcWorker {
                 api.describe_status(status)
             ));
         }
-        let mut worker = Self {
+        let mut active = Self {
             api,
             displays: HashMap::new(),
         };
-        let outputs = worker
+        let outputs = active
             .refresh_displays(false)
-            .map_or(0, |()| worker.displays.len());
+            .map_or(0, |()| active.displays.len());
         info!(
             outputs,
             "Denial brightness registered the native DDC/CI provider"
         );
-        Ok(worker)
+        Ok(active)
     }
 
     fn refresh_displays(&mut self, redetect: bool) -> Result<(), String> {
@@ -891,21 +1101,69 @@ impl DdcWorker {
     }
 }
 
+enum DdcState {
+    Uninitialized,
+    Ready(DdcActive),
+    Unavailable,
+}
+
+struct DdcWorker {
+    state: DdcState,
+}
+
+impl DdcWorker {
+    fn lazy() -> Self {
+        Self {
+            state: DdcState::Uninitialized,
+        }
+    }
+
+    fn start() -> Result<Self, String> {
+        Ok(Self {
+            state: DdcState::Ready(DdcActive::start()?),
+        })
+    }
+
+    fn active(&mut self) -> Option<&mut DdcActive> {
+        if matches!(self.state, DdcState::Uninitialized) {
+            match DdcActive::start() {
+                Ok(active) => self.state = DdcState::Ready(active),
+                Err(error) => {
+                    info!(
+                        unavailable = %format!("DDC/CI: {error}"),
+                        "some brightness providers are unavailable"
+                    );
+                    self.state = DdcState::Unavailable;
+                }
+            }
+        }
+        match &mut self.state {
+            DdcState::Ready(active) => Some(active),
+            DdcState::Uninitialized | DdcState::Unavailable => None,
+        }
+    }
+}
+
 impl BrightnessProvider for DdcWorker {
     fn name(&self) -> &'static str {
         "DDC/CI"
     }
 
     fn controls(&mut self, connector: &str) -> bool {
-        self.display(connector).is_some()
+        self.active()
+            .is_some_and(|active| active.display(connector).is_some())
     }
 
     fn read(&mut self, connector: &str) -> Result<f64, String> {
-        self.read_level(connector)
+        self.active()
+            .ok_or_else(|| "DDC/CI provider is unavailable".to_owned())?
+            .read_level(connector)
     }
 
     fn set(&mut self, connector: &str, level: f64) -> Result<(), String> {
-        self.set_level(connector, level)
+        self.active()
+            .ok_or_else(|| "DDC/CI provider is unavailable".to_owned())?
+            .set_level(connector, level)
     }
 }
 
@@ -955,7 +1213,9 @@ fn brightness_command_parts(
             PendingBrightnessCommand::Adjust(delta),
         )),
         // Callers take fades out first.
-        BrightnessCommand::Stop | BrightnessCommand::Fade { .. } => None,
+        BrightnessCommand::Stop
+        | BrightnessCommand::Fade { .. }
+        | BrightnessCommand::Light { .. } => None,
     }
 }
 
@@ -997,7 +1257,7 @@ fn receive_brightness_batch(
     loop {
         let timeout = deadline.saturating_duration_since(Instant::now());
         match commands.recv_timeout(timeout) {
-            Ok(command @ BrightnessCommand::Fade { .. }) => {
+            Ok(command @ (BrightnessCommand::Fade { .. } | BrightnessCommand::Light { .. })) => {
                 // A fade starts now: the batch so far goes first.
                 deferred.push_back(command);
                 return Some(pending);
@@ -1029,12 +1289,32 @@ pub(super) fn run_brightness_worker(
         let Some(first) = deferred.pop_front().or_else(|| commands.recv().ok()) else {
             break;
         };
-        if let BrightnessCommand::Fade { connector, toward } = first {
-            if !worker.fade(&connector, toward, &commands, &mut deferred) {
-                break;
+        let first = match first {
+            BrightnessCommand::Fade { connector, toward } => {
+                if !worker.fade(&connector, toward, &commands, &mut deferred) {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
+            BrightnessCommand::Light {
+                connector,
+                monitor_id,
+                lux,
+            } => {
+                if !worker.follow_light(
+                    &connector,
+                    monitor_id,
+                    lux,
+                    &commands,
+                    &mut deferred,
+                    &events,
+                ) {
+                    break;
+                }
+                continue;
+            }
+            command => command,
+        };
         let Some(batch) = receive_brightness_batch(first, &commands, &mut deferred) else {
             break;
         };
@@ -1055,3 +1335,67 @@ pub(super) fn run_brightness_worker(
 #[cfg(test)]
 #[path = "brightness_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cached_file_tests {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    static NEXT_CACHE_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let sequence = NEXT_CACHE_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "denial-backlight-cache-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cached_backlight_handle_is_reused_and_reopened_on_path_change() {
+        let dir = TempDir::new();
+        let panel_a = dir.0.join("panel_a");
+        let panel_b = dir.0.join("panel_b");
+        fs::create_dir(&panel_a).unwrap();
+        fs::create_dir(&panel_b).unwrap();
+        fs::write(panel_a.join("brightness"), "0\n").unwrap();
+        fs::write(panel_b.join("brightness"), "0\n").unwrap();
+
+        let mut cached = None;
+        write_backlight_cached(&mut cached, &panel_a, 12).unwrap();
+        let first_fd = cached.as_ref().unwrap().1.as_raw_fd();
+        assert_eq!(read_u32(&panel_a.join("brightness")).unwrap(), 12);
+
+        // Consecutive writes to the same panel reuse the open descriptor.
+        write_backlight_cached(&mut cached, &panel_a, 120).unwrap();
+        assert_eq!(cached.as_ref().unwrap().1.as_raw_fd(), first_fd);
+        assert_eq!(read_u32(&panel_a.join("brightness")).unwrap(), 120);
+
+        // Switching paths replaces the cached handle cleanly.
+        write_backlight_cached(&mut cached, &panel_b, 80).unwrap();
+        assert_eq!(cached.as_ref().unwrap().0, panel_b);
+        assert_eq!(read_u32(&panel_b.join("brightness")).unwrap(), 80);
+
+        // Missing attribute is never recreated.
+        let missing = dir.0.join("missing");
+        fs::create_dir(&missing).unwrap();
+        let err = write_backlight_cached(&mut cached, &missing, 50).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(cached.is_none());
+        assert!(!missing.join("brightness").exists());
+    }
+}

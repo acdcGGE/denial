@@ -600,7 +600,7 @@ source_audit() {
       and .package.version_source == "denial-release-tag"
       and .package.epoch == 1
       and .package.architecture == "x86_64"
-      and .compatibility.flutter_engine_abi == "3.47.5.denial3"
+      and .compatibility.flutter_engine_abi == "3.47.5.denial4"
       and .assurances.offline_source_closure == false
       and .assurances.reproducible_package == false
       and .assurances.signed_generation_tags == false
@@ -645,7 +645,7 @@ source_audit() {
       and .package.name == "denial-ui-development"
       and .package.architecture == "x86_64"
       and .compatibility.denial_ui_development_api == 1
-      and .compatibility.flutter_engine_abi == "3.47.5.denial3"
+      and .compatibility.flutter_engine_abi == "3.47.5.denial4"
       and .runtime.engine_mode == "debug-jit"
       and .runtime.flutter_tool_snapshot_kind == "app-aot-elf"
       and .runtime.flutter_tool_runtime == "dartaotruntime"
@@ -669,10 +669,9 @@ source_audit() {
       and .flutter.branch == "denial/3.47.5"
       and (.flutter.revision | test("^[0-9a-f]{40}$"))
       and (.flutter.upstream_revision | test("^[0-9a-f]{40}$"))
-      and .skia.repository == "https://github.com/denialwm/skia.git"
-      and .skia.branch == "denial/3.47.5-r1"
+      and .skia.repository == "https://skia.googlesource.com/skia.git"
       and (.skia.revision | test("^[0-9a-f]{40}$"))
-      and (.skia.upstream_revision | test("^[0-9a-f]{40}$"))
+      and .skia.upstream_revision == .skia.revision
       and .depot_tools.repository ==
         "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
       and (.depot_tools.revision | test("^[0-9a-f]{40}$"))
@@ -1150,6 +1149,7 @@ source_audit() {
     "$ROOT/tools/verify-denial-package-payload" \
     "$ROOT/tools/verify-denial-native-package-metadata" \
     "$ROOT/tools/lib/denial-architecture.sh" \
+    "$ROOT/tools/lib/denial-fedora-releases.sh" \
     "$ROOT/tools/verify-denial-published-apk-packages" \
     "$ROOT/tools/verify-denial-rpm-repository" \
     "$ROOT/tools/verify-denial-published-repositories" \

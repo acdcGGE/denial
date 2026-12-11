@@ -19,7 +19,7 @@
   yq-go,
   taskbarSrc ? null,
   denialAppsSrc ? null,
-  gpuiTouchSrc ? null,
+  gpuiSrc ? null,
   version ? "0.0.0+unknown",
   buildIdentity ? "nix.unknown",
   sourceRevision ? "unknown",
@@ -99,7 +99,7 @@ let
   # Settings, Welcome and the Polkit agent: GPUI programs from denial-apps, at the commits
   # settings/SOURCE_LOCK.json names.
   settingsApp = callPackage ./settings.nix {
-    inherit denialAppsSrc gpuiTouchSrc;
+    inherit denialAppsSrc gpuiSrc;
     version = "0.0.0";
   };
   pluginBuildKit = callPackage ./plugin-build-kit.nix {
@@ -136,6 +136,9 @@ let
     "docs/PLUGIN_DEVELOPMENT.md"
     "packaging/arch/denial-portal.service"
     "packaging/denial-fingerprint.rules"
+    "packaging/denial-protect-session"
+    "packaging/denial-protect@.service"
+    "packaging/denial-protect.rules"
     "packaging/arch/denial-portals.conf"
     "packaging/arch/denial-session"
     "packaging/arch/denial.desktop"
@@ -242,6 +245,18 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       $out/share/xdg-desktop-portal/portals/denial.portal
     install -Dm644 ${packageSrc}/packaging/denial-fingerprint.rules \
       $out/share/polkit-1/rules.d/50-denial-fingerprint.rules
+    install -Dm644 ${packageSrc}/packaging/denial-protect.rules \
+      $out/share/polkit-1/rules.d/50-denial-protect.rules
+    install -Dm755 ${packageSrc}/packaging/denial-protect-session \
+      $out/lib/denial/denial-protect-session
+    substituteInPlace $out/lib/denial/denial-protect-session \
+      --replace-fail '#!/bin/sh' '#!${stdenvNoCC.shell}' \
+      --replace-fail 'systemctl set-property' '${systemd}/bin/systemctl set-property' \
+      --replace-fail 'chown root' '${coreutils}/bin/chown root'
+    install -Dm644 ${packageSrc}/packaging/denial-protect@.service \
+      $out/lib/systemd/system/denial-protect@.service
+    substituteInPlace $out/lib/systemd/system/denial-protect@.service \
+      --replace-fail '/bin/sh /usr/lib/denial' "$out/lib/denial"
     install -Dm644 \
       ${packageSrc}/packaging/arch/org.freedesktop.impl.portal.desktop.denial.service \
       $out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service
@@ -263,6 +278,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     for manual in denialctl deniald denial-session denial-portal; do
       install -Dm644 ${packageSrc}/docs/man/$manual.1 $out/share/man/man1/$manual.1
     done
+    install -d $out/share/denial/dictionaries
+    for dict in ${packageSrc}/compositor/text-prediction/data/*.words.gz; do
+      [ "$(basename "$dict")" = "en.words.gz" ] && continue
+      install -Dm644 "$dict" "$out/share/denial/dictionaries/$(basename "$dict")"
+    done
+    install -Dm644 ${packageSrc}/compositor/text-prediction/data/ATTRIBUTION.md \
+      $out/share/doc/denial/DICTIONARIES.md
     install -Dm644 ${packageSrc}/packages/denial_flutter_sdk/assets/wallpapers/ATTRIBUTION.md \
       $out/share/doc/denial/WALLPAPERS.md
     install -Dm644 ${packageSrc}/packages/denial_flutter_sdk/assets/cursors/BIBATA_MODERN_ICE.md \

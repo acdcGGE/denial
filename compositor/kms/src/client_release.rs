@@ -11,11 +11,11 @@
 //! is released on the CPU.
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states};
 use smithay::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -38,7 +38,6 @@ impl ClientRelease {
     /// one queue complete in order, so the newest covers every earlier
     /// sample. The Vulkan composer adds a second queue: a sample on the other
     /// one that may still run is merged in.
-    #[cfg(feature = "flutter")]
     pub fn sampled_by(&self, fence: &Arc<OwnedFd>) {
         let mut sampled = self
             .sampled
@@ -64,8 +63,7 @@ impl ClientRelease {
     }
 }
 
-#[cfg(feature = "flutter")]
-fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
+pub fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
     use std::os::fd::AsRawFd;
     let mut pollfd = libc::pollfd {
         fd: fence.as_raw_fd(),
@@ -81,19 +79,16 @@ fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn signalled(fence: &OwnedFd) -> bool {
     poll_fence(fence, 0)
 }
 
-#[cfg(feature = "flutter")]
 fn wait(fence: &OwnedFd) {
     poll_fence(fence, -1);
 }
 
 /// A sync_file that signals once both do (SYNC_IOC_MERGE).
-#[cfg(feature = "flutter")]
-fn merge(first: &OwnedFd, second: &OwnedFd) -> std::io::Result<OwnedFd> {
+pub fn merge(first: &OwnedFd, second: &OwnedFd) -> std::io::Result<OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd};
     #[repr(C)]
     struct SyncMergeData {
@@ -132,7 +127,6 @@ impl Drop for ClientRelease {
                 Ok(()) => return,
                 Err(error) => {
                     warn!(%error, "could not attach a release fence; signalling once it signals");
-                    #[cfg(feature = "flutter")]
                     wait(&fence);
                 }
             }
@@ -205,7 +199,6 @@ pub fn replace(surface: &WlSurface, point: Option<DrmSyncPoint>) {
     drop((previous, unused));
 }
 
-#[cfg(feature = "flutter")]
 /// The release a new guard of the surface's current buffer must carry.
 pub fn current(states: &SurfaceData) -> Option<Arc<ClientRelease>> {
     states.data_map.get::<CurrentRelease>().and_then(|slot| {
@@ -214,4 +207,96 @@ pub fn current(states: &SurfaceData) -> Option<Arc<ClientRelease>> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     })
+}
+
+/// Whether a surface's buffers go to a display plane, so its commits apply
+/// before the client has finished drawing them (latched unsignaled), as
+/// SurfaceFlinger latches a game's buffer: the plane's flip waits for the
+/// buffer's acquire fence instead of the commit, which gives the client until
+/// the flip rather than until the latch a refresh before it. The output
+/// scheduler sets it while a direct frame shows the surface and clears it when
+/// that output composes; a composited buffer the client has not finished is
+/// waited for on the GPU.
+#[derive(Debug, Default)]
+pub struct ScanoutLatch(AtomicBool);
+
+impl ScanoutLatch {
+    pub fn set(&self, scanned_out: bool) {
+        self.0.store(scanned_out, Ordering::Relaxed);
+    }
+
+    pub fn scanned_out(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What a guard of the surface's current buffer carries for latching
+/// unsignaled: the buffer's acquire fence while it may be pending, and the
+/// surface's latch.
+#[derive(Default)]
+pub struct Latched {
+    pub acquire: Option<Arc<OwnedFd>>,
+    pub latch: Option<Arc<ScanoutLatch>>,
+}
+
+/// The acquire fence of the buffer a surface shows, when its commit applied
+/// before the fence signalled.
+#[derive(Default)]
+struct CurrentAcquire(Mutex<Option<Arc<OwnedFd>>>);
+
+/// Whether the surface's commits latch without waiting for their acquire
+/// fence: its buffers go to a plane.
+pub fn latches_unsignaled(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<Arc<ScanoutLatch>>()
+            .is_some_and(|latch| latch.scanned_out())
+    })
+}
+
+/// After a commit attached or removed a buffer: keep the new buffer's acquire
+/// fence when the commit applied before it signalled. Only a surface that was
+/// ever on a plane latches unsignaled; any other skips the look.
+pub fn replace_acquire(surface: &WlSurface) {
+    with_states(surface, |states| {
+        if states.data_map.get::<Arc<ScanoutLatch>>().is_none() {
+            return;
+        }
+        let pending = states
+            .cached_state
+            .get::<DrmSyncobjCachedState>()
+            .current()
+            .acquire_point
+            .as_ref()
+            .and_then(|point| point.export_sync_file().ok())
+            .filter(|fence| !signalled(fence))
+            .map(Arc::new);
+        let slot = states
+            .data_map
+            .get_or_insert_threadsafe(CurrentAcquire::default);
+        *slot
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pending;
+    });
+}
+
+/// What a new guard of the surface's current buffer carries
+/// (`ScanoutLatch`).
+pub fn latched(states: &SurfaceData) -> Latched {
+    Latched {
+        acquire: states.data_map.get::<CurrentAcquire>().and_then(|slot| {
+            slot.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }),
+        latch: Some(
+            states
+                .data_map
+                .get_or_insert_threadsafe(|| Arc::new(ScanoutLatch::default()))
+                .clone(),
+        ),
+    }
 }

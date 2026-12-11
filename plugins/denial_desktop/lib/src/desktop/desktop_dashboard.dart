@@ -23,6 +23,7 @@ import 'package:denial_flutter_sdk/controls.dart';
 import 'desktop_app_volume_manager.dart';
 import 'desktop_audio_device_dropdown.dart';
 import 'desktop_dashboard_bluetooth.dart';
+import '../features/default_shell/panel_composition.dart';
 import 'desktop_dashboard_controls.dart';
 import 'desktop_dashboard_power_modes.dart';
 import 'desktop_workspace.dart';
@@ -35,11 +36,16 @@ enum _DashboardDetail { power, notifications }
 class DesktopDashboard extends ConsumerStatefulWidget {
   const DesktopDashboard({
     super.key,
+    this.active = true,
     required this.onEnter,
     required this.onExit,
     required this.onOpenSettings,
   });
 
+  /// True while the dashboard is open or animating. When false (completely
+  /// closed and offstage), the dashboard avoids subscribing to live system
+  /// providers or rebuilding hidden cards.
+  final bool active;
   final VoidCallback onEnter;
   final VoidCallback onExit;
   final VoidCallback onOpenSettings;
@@ -72,6 +78,18 @@ class _DesktopDashboardState extends ConsumerState<DesktopDashboard>
   };
   Rect _origin = Rect.zero;
   double _originRight = 0;
+
+  @override
+  void didUpdateWidget(covariant DesktopDashboard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active && !widget.active && _detailOpen) {
+      if (_detail == _DashboardDetail.power) {
+        ref.read(sessionPowerProvider.notifier).cancelConfirmation();
+      }
+      _detail = null;
+      _expansion.value = 0;
+    }
+  }
 
   @override
   void dispose() {
@@ -150,6 +168,9 @@ class _DesktopDashboardState extends ConsumerState<DesktopDashboard>
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.active) {
+      return const SizedBox.shrink();
+    }
     final theme = ShellTheme.of(context);
     final scale = ref.watch(
       shellSettingsProvider.select((s) => s.animations.durationScale),
@@ -356,6 +377,13 @@ class DesktopDashboardCardLayout extends ConsumerWidget {
           powerModes,
           if (bluetoothShown)
             SizedBox(height: _dashboardBluetoothMaxHeight, child: bluetooth),
+          for (final card in ref.watch(dashboardCardsProvider)) ...[
+            const SizedBox(height: 12),
+            DashboardCard(
+              key: ValueKey(card.id),
+              child: Builder(builder: card.build),
+            ),
+          ],
         ],
       ),
     );

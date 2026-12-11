@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:denial_sdk/system.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
@@ -18,6 +19,18 @@ class WorkspaceStatus {
   final int count;
   final int active;
   final Set<int> occupied;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WorkspaceStatus &&
+          other.count == count &&
+          other.active == active &&
+          setEquals(other.occupied, occupied);
+
+  @override
+  int get hashCode =>
+      Object.hash(count, active, Object.hashAllUnordered(occupied));
 }
 
 /// A user application window, without native surfaces or controller access.
@@ -30,6 +43,7 @@ class ApplicationWindow {
     required this.minimized,
     this.tiled = false,
     this.previewSize = Size.zero,
+    this.wantsAttention = false,
   });
   final int id;
   final String appId;
@@ -37,12 +51,40 @@ class ApplicationWindow {
   final bool active;
   final bool minimized;
 
+  /// The app asked for the user and the window has not had the focus since.
+  final bool wantsAttention;
+
   /// The desktop layout manages this window as a tile.
   final bool tiled;
 
   /// Logical bounds of the content rendered by [ShellWindowServices.buildWindowPreview].
   /// Zero means the window has not supplied usable dimensions yet.
   final Size previewSize;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ApplicationWindow &&
+          other.id == id &&
+          other.appId == appId &&
+          other.title == title &&
+          other.active == active &&
+          other.minimized == minimized &&
+          other.wantsAttention == wantsAttention &&
+          other.tiled == tiled &&
+          other.previewSize == previewSize;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    appId,
+    title,
+    active,
+    minimized,
+    wantsAttention,
+    tiled,
+    previewSize,
+  );
 }
 
 /// A catalog entry that can be retained by panels even when no window exists.
@@ -65,6 +107,14 @@ abstract interface class MediaCommands {
   Future<void> previous();
   Future<void> playPause();
   Future<void> next();
+
+  /// Moves the current track to [position]; nothing happens unless the player
+  /// is [MprisPlaybackState.seekable].
+  Future<void> seek(Duration position);
+
+  /// Controls the player with this [MprisPlaybackState.serviceName] for as long
+  /// as it runs. With null, the player that plays.
+  Future<void> choosePlayer(String? serviceName);
 }
 
 /// Window projections and presentation actions supplied by the host.
@@ -132,6 +182,10 @@ abstract interface class ShellAudioServices {
   /// Whether an audio service has reported the volume. Until it has, show the
   /// volume as unavailable: interactions are ignored.
   ProviderListenable<bool> get volumeAvailable;
+
+  /// Whether the output is muted. Muting keeps [volume] as it is.
+  ProviderListenable<bool> get muted;
+  void setMuted(bool value);
   void beginVolumeInteraction();
   void setVolume(double value);
   void commitVolume(double value);
@@ -145,6 +199,9 @@ abstract interface class ShellConnectivityServices {
 /// Media playback state and semantic controls.
 abstract interface class ShellMediaServices {
   ProviderListenable<AsyncValue<MprisPlaybackState>> get media;
+
+  /// Every player there is, for [MediaCommands.choosePlayer].
+  ProviderListenable<AsyncValue<List<MprisPlaybackState>>> get mediaPlayers;
   ProviderListenable<MediaCommands> get mediaCommands;
 }
 

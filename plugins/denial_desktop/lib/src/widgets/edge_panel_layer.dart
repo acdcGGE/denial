@@ -1,10 +1,7 @@
-import 'dart:math' as math;
-
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
-import 'package:denial_desktop/src/state/reference_shell_state.dart';
 
-import 'package:flutter/gestures.dart' show DeviceGestureSettings;
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -87,22 +84,31 @@ class MobileKeyboardViewport extends ConsumerStatefulWidget {
 class _MobileKeyboardViewportState
     extends ConsumerState<MobileKeyboardViewport> {
   final _translation = ValueNotifier(Offset.zero);
+  late final ValueListenable<double> _drag;
+  late final ValueListenable<double> _scroll;
   double _panelHeight = 0;
 
-  void _updateTranslation(({double progress, double scroll}) position) {
-    final keyboardOffset = _panelHeight * position.progress;
-    _translation.value = Offset(0, -position.scroll.clamp(0.0, keyboardOffset));
+  @override
+  void initState() {
+    super.initState();
+    final controller = ref.read(referenceShellProvider.notifier);
+    _drag = controller.edgePanelDrag..addListener(_syncTranslation);
+    _scroll = controller.edgePanelViewportScroll..addListener(_syncTranslation);
   }
 
-  ({double progress, double scroll}) _position(ReferenceShellState state) => (
-    progress: widget.appScene && state.primaryWindowHandlesKeyboard
+  void _syncTranslation() {
+    final state = ref.read(referenceShellProvider);
+    final progress = widget.appScene && state.primaryWindowHandlesKeyboard
         ? 0.0
-        : state.edgePanelDragProgress,
-    scroll: state.edgePanelViewportScroll,
-  );
+        : (state.edgePanelVisible ? 1.0 : _drag.value);
+    final keyboardOffset = _panelHeight * progress;
+    _translation.value = Offset(0, -_scroll.value.clamp(0.0, keyboardOffset));
+  }
 
   @override
   void dispose() {
+    _drag.removeListener(_syncTranslation);
+    _scroll.removeListener(_syncTranslation);
     _translation.dispose();
     super.dispose();
   }
@@ -110,8 +116,13 @@ class _MobileKeyboardViewportState
   @override
   Widget build(BuildContext context) {
     ref.listen(
-      referenceShellProvider.select(_position),
-      (_, next) => _updateTranslation(next),
+      referenceShellProvider.select(
+        (state) => (
+          state.edgePanelVisible,
+          widget.appScene && state.primaryWindowHandlesKeyboard,
+        ),
+      ),
+      (_, _) => _syncTranslation(),
     );
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
@@ -122,7 +133,7 @@ class _MobileKeyboardViewportState
           constraints.biggest,
           shortcuts: shortcuts,
         );
-        _updateTranslation(_position(ref.read(referenceShellProvider)));
+        _syncTranslation();
         return CompositedTranslation(
           translation: _translation,
           devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
@@ -155,15 +166,26 @@ class KeyboardRide extends ConsumerStatefulWidget {
 
 class _KeyboardRideState extends ConsumerState<KeyboardRide> {
   final _translation = ValueNotifier(Offset.zero);
+  late final ValueListenable<double> _drag;
   double _panelHeight = 0;
 
-  void _update(double progress) {
+  @override
+  void initState() {
+    super.initState();
+    _drag = ref.read(referenceShellProvider.notifier).edgePanelDrag
+      ..addListener(_sync);
+  }
+
+  void _sync() {
+    final state = ref.read(referenceShellProvider);
+    final progress = state.edgePanelVisible ? 1.0 : _drag.value;
     final keys = _panelHeight * progress + widget.gap - widget.clearance;
     _translation.value = Offset(0, keys > 0 ? -keys : 0);
   }
 
   @override
   void dispose() {
+    _drag.removeListener(_sync);
     _translation.dispose();
     super.dispose();
   }
@@ -171,8 +193,8 @@ class _KeyboardRideState extends ConsumerState<KeyboardRide> {
   @override
   Widget build(BuildContext context) {
     ref.listen(
-      referenceShellProvider.select((state) => state.edgePanelDragProgress),
-      (_, progress) => _update(progress),
+      referenceShellProvider.select((state) => state.edgePanelVisible),
+      (_, _) => _sync(),
     );
     _panelHeight = ReferenceShellMetrics.edgePanelHeight(
       MediaQuery.sizeOf(context),
@@ -180,7 +202,7 @@ class _KeyboardRideState extends ConsumerState<KeyboardRide> {
         referenceShellProvider.select((state) => state.oskShortcuts),
       ),
     );
-    _update(ref.read(referenceShellProvider).edgePanelDragProgress);
+    _sync();
     return CompositedTranslation(
       translation: _translation,
       devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
@@ -201,6 +223,7 @@ class EdgePanelLayer extends ConsumerStatefulWidget {
 class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  late final ValueListenable<double> _drag;
   final _translation = ValueNotifier(Offset.zero);
   double _panelHeight = 0;
   bool _shown = false;
@@ -213,13 +236,22 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   void initState() {
     super.initState();
     final state = ref.read(referenceShellProvider);
+    _drag = ref.read(referenceShellProvider.notifier).edgePanelDrag
+      ..addListener(_followDrag);
     _controller = AnimationController.unbounded(
       vsync: this,
-      value: state.edgePanelVisible ? 1.0 : state.edgePanelDragProgress,
+      value: state.edgePanelVisible ? 1.0 : _drag.value,
     )..addListener(_updatePresentation);
     _shown = unit(_controller.value) > 0.001;
     _scrollReady = unit(_controller.value) >= 0.98;
     ref.read(hapticsServiceProvider).prewarm();
+  }
+
+  // The drag moves the keyboard on every frame without touching shell state.
+  void _followDrag() {
+    if (!ref.read(referenceShellProvider).edgePanelDragActive) return;
+    _controller.stop();
+    _controller.value = _drag.value;
   }
 
   @override
@@ -241,6 +273,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
 
   @override
   void dispose() {
+    _drag.removeListener(_followDrag);
     _controller.dispose();
     _translation.dispose();
     super.dispose();
@@ -284,11 +317,11 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
     });
   }
 
-  void _onPanelChanged((bool, double, bool) signal) {
-    final (visible, drag, dragActive) = signal;
+  void _onPanelChanged((bool, bool) signal) {
+    final (visible, dragActive) = signal;
     if (dragActive) {
       _controller.stop();
-      _controller.value = drag;
+      _controller.value = visible ? 1.0 : _drag.value;
     } else {
       _reportMotion(visible);
       springTo(
@@ -302,13 +335,9 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<(bool, double, bool)>(
+    ref.listen<(bool, bool)>(
       referenceShellProvider.select(
-        (state) => (
-          state.edgePanelVisible,
-          state.edgePanelDragProgress,
-          state.edgePanelDragActive,
-        ),
+        (state) => (state.edgePanelVisible, state.edgePanelDragActive),
       ),
       (_, next) => _onPanelChanged(next),
     );
@@ -366,14 +395,10 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
     final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
     final target = ReferenceShellMetrics.edgePanelGestureRect(size);
-    final free = math.max(
-      target.left,
-      ReferenceShellMetrics.gestureRect(size).right,
-    );
     return Positioned(
       right: 0,
       bottom: ReferenceShellMetrics.gestureBottomInset,
-      width: ReferenceShellMetrics.edgePanelGestureWidth,
+      width: target.width,
       height: ReferenceShellMetrics.edgePanelGestureHeight,
       child: TextFieldTapRegion(
         child: IgnorePointer(
@@ -393,10 +418,7 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
                 : Stack(
                     children: [
                       Positioned(
-                        left:
-                            (free + size.width) / 2 -
-                            _pillWidth / 2 -
-                            target.left,
+                        left: target.width / 2 - _pillWidth / 2,
                         bottom:
                             ReferenceShellMetrics.gesturePillCentre -
                             ReferenceShellMetrics.gestureBottomInset -
@@ -477,14 +499,18 @@ class _EdgePanelScrollStrip extends ConsumerWidget {
         behavior: HitTestBehavior.opaque,
         // The content follows the finger: up lifts it from under the
         // keyboard.
-        onVerticalDragStart: (_) =>
-            ref.read(keyboardHandleUsedProvider.notifier).markUsed(),
+        onVerticalDragStart: (_) {
+          ref.read(keyboardHandleUsedProvider.notifier).markUsed();
+          controller.startEdgePanelViewportScroll();
+        },
         onVerticalDragUpdate: (details) {
           controller.updateEdgePanelViewportScroll(
             -details.delta.dy * ReferenceShellMetrics.edgePanelScrollMultiplier,
             panelHeight,
           );
         },
+        onVerticalDragEnd: (_) => controller.endEdgePanelViewportScroll(),
+        onVerticalDragCancel: () => controller.endEdgePanelViewportScroll(),
         child: thumb ? const _ScrollThumb() : const SizedBox.expand(),
       ),
     );
@@ -528,13 +554,18 @@ class _ScrollThumbState extends ConsumerState<_ScrollThumb>
     ),
   ]).animate(_nudge);
 
+  late final ValueListenable<double> _scroll = ref
+      .read(referenceShellProvider.notifier)
+      .edgePanelViewportScroll;
+  late final Listenable _thumbMotion = Listenable.merge([_lift, _scroll]);
+
   @override
   void initState() {
     super.initState();
     final state = ref.read(referenceShellProvider);
     final covers = !state.primaryWindowHandlesKeyboard;
     if (covers &&
-        state.edgePanelViewportScroll == 0.0 &&
+        _scroll.value == 0.0 &&
         !ref.read(keyboardHandleUsedProvider)) {
       _nudge.forward();
     }
@@ -548,12 +579,9 @@ class _ScrollThumbState extends ConsumerState<_ScrollThumb>
 
   @override
   Widget build(BuildContext context) {
-    final scroll = ref.watch(
-      referenceShellProvider.select((state) => state.edgePanelViewportScroll),
-    );
     final color = context.shellColors.gesturePill.withValues(alpha: 0.85);
     return AnimatedBuilder(
-      animation: _lift,
+      animation: _thumbMotion,
       builder: (context, child) => Stack(
         children: [
           Positioned(
@@ -563,7 +591,8 @@ class _ScrollThumbState extends ConsumerState<_ScrollThumb>
                 2,
             bottom:
                 _EdgePanelScrollStrip._thumbRest +
-                scroll / ReferenceShellMetrics.edgePanelScrollMultiplier +
+                _scroll.value /
+                    ReferenceShellMetrics.edgePanelScrollMultiplier +
                 _lift.value,
             width: _EdgePanelScrollStrip._thumbWidth,
             height: _EdgePanelScrollStrip._thumbLength,
@@ -586,14 +615,8 @@ class _ScrollThumbState extends ConsumerState<_ScrollThumb>
 class _EdgePanelSheet extends ConsumerWidget {
   const _EdgePanelSheet();
 
-  /// How far a finger travels before it drags the sheet instead of typing:
-  /// about half a key, twice the default slop, so a key touch that wanders
-  /// still types.
-  static const _dragSlop = 36.0;
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
@@ -602,28 +625,49 @@ class _EdgePanelSheet extends ConsumerWidget {
       size,
       shortcuts: shortcuts,
     );
-    final media = MediaQuery.of(context);
 
     return Align(
       alignment: Alignment.bottomCenter,
-      child: MediaQuery(
-        data: media.copyWith(
-          gestureSettings: const DeviceGestureSettings(touchSlop: _dragSlop),
-        ),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onVerticalDragStart: (_) => controller.startEdgePanelDrag(),
-          onVerticalDragUpdate: (details) {
-            controller.updateEdgePanelDrag(Offset(0.0, details.delta.dy));
-          },
-          onVerticalDragEnd: (details) {
-            controller.endEdgePanelDrag(details.primaryVelocity ?? 0.0);
-          },
-          onVerticalDragCancel: () => controller.endEdgePanelDrag(0.0),
-          child: SizedBox(
-            width: double.infinity,
-            height: panelHeight,
-            child: const _EdgePanelContent(),
+      child: SizedBox(
+        width: double.infinity,
+        height: panelHeight,
+        child: const _EdgePanelContent(),
+      ),
+    );
+  }
+}
+
+/// The keyboard's top edge, above the suggestions: dragging it or the
+/// suggestion strip directly below it down closes the keyboard. Keys never
+/// move the sheet, so a key touch that wanders still types.
+class _EdgePanelHandle extends ConsumerWidget {
+  const _EdgePanelHandle();
+
+  static const double _pillWidth = 44;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final controller = ref.read(referenceShellProvider.notifier);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: (_) => controller.startEdgePanelDrag(),
+      onVerticalDragUpdate: (details) {
+        controller.updateEdgePanelDrag(Offset(0.0, details.delta.dy));
+      },
+      onVerticalDragEnd: (details) {
+        controller.endEdgePanelDrag(details.primaryVelocity ?? 0.0);
+      },
+      onVerticalDragCancel: () => controller.endEdgePanelDrag(0.0),
+      child: SizedBox(
+        height: ReferenceShellMetrics.oskHandleHeight,
+        child: Center(
+          child: Container(
+            width: _pillWidth,
+            height: PillLiquid.restThickness,
+            decoration: BoxDecoration(
+              color: context.shellColors.gesturePill.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(PillLiquid.restThickness / 2),
+            ),
           ),
         ),
       ),
@@ -638,9 +682,9 @@ class _EdgePanelContent extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final bridge = ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
-    final vibrate = ref.watch(
+    final (vibrate, osk) = ref.watch(
       shellSettingsProvider.select(
-        (settings) => settings.sound.keyboardVibration,
+        (settings) => (settings.sound.keyboardVibration, settings.osk),
       ),
     );
     final shortcuts = ref.watch(
@@ -653,7 +697,7 @@ class _EdgePanelContent extends ConsumerWidget {
         ) ??
         const DenialKeyboardConfiguration.defaults();
     final layout = keyboard.active;
-    final switches = keyboard.layouts.length > 1;
+    final settingsController = ref.read(shellSettingsProvider.notifier);
     final theme = ShellTheme.of(context);
     // The keys sit beside the clipped glass, not in it: key popups rise
     // above the panel's top edge.
@@ -676,29 +720,51 @@ class _EdgePanelContent extends ConsumerWidget {
             ),
           ),
         ),
-        RepaintBoundary(
-          // Keep OSK presses inside the focused EditableText tap group. A
-          // keyboard key must not look like an outside tap and retire the
-          // editor before its command is delivered.
-          child: TextFieldTapRegion(
-            child: ShellOskPanel(
-              layout: oskLetterLayout(layout.layout, layout.variant),
-              layoutName: layout.label,
-              onNextLayout: switches ? bridge.nextKeyboardLayout : null,
-              onKeyDown: vibrate ? haptics.pulse : null,
-              onKey: (intent) => _sendOskIntent(bridge, intent),
-              shortcuts: shortcuts,
-              onShortcutsChanged: controller.setOskShortcuts,
-              textInputStates: bridge.textInputStates,
-              predictions: bridge.textPredictions,
-              onPredict: (word) => bridge.requestTextPrediction(
-                serial: word.serial,
-                word: word.word,
-                touchX: word.touchX,
-                touchY: word.touchY,
-                manualCapital: word.manualCapital,
+        // Keep OSK presses inside the focused EditableText tap group. A
+        // keyboard key must not look like an outside tap and retire the
+        // editor before its command is delivered.
+        TextFieldTapRegion(
+          child: Column(
+            children: [
+              const _EdgePanelHandle(),
+              Expanded(
+                child: RepaintBoundary(
+                  child: ShellOskPanel(
+                    layout: oskLetterLayout(layout.layout, layout.variant),
+                    layoutName: osk.predictionLanguageLabel,
+                    onNextLayout: osk.canCyclePredictionLanguage
+                        ? settingsController.cycleOskPredictionLanguage
+                        : null,
+                    onKeyDown: vibrate ? haptics.pulse : null,
+                    autocorrect: osk.autocorrect,
+                    showKeyPopup: osk.keyPopup,
+                    onKey: (intent) => _sendOskIntent(bridge, intent),
+                    shortcuts: shortcuts,
+                    onShortcutsChanged: controller.setOskShortcuts,
+                    onStripDragStart: controller.startEdgePanelDrag,
+                    onStripDragUpdate: (dy) =>
+                        controller.updateEdgePanelDrag(Offset(0.0, dy)),
+                    onStripDragEnd: controller.endEdgePanelDrag,
+                    onStripDragCancel: () => controller.endEdgePanelDrag(0.0),
+                    textInputStates: bridge.textInputStates,
+                    predictions: bridge.textPredictions,
+                    onPredict: (word) => bridge.requestTextPrediction(
+                      serial: word.serial,
+                      word: word.word,
+                      touchX: word.touchX,
+                      touchY: word.touchY,
+                      manualCapital: word.manualCapital,
+                    ),
+                    onSwipe: (swipe) => bridge.requestSwipePrediction(
+                      serial: swipe.serial,
+                      x: swipe.x,
+                      y: swipe.y,
+                      milliseconds: swipe.milliseconds,
+                    ),
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
         ),
       ],

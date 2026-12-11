@@ -33,6 +33,7 @@ class _LockBackdrop extends ConsumerWidget {
                     ? 'lock-wallpaper-blur'
                     : 'lock-wallpaper-blur-${output.monitorId}',
               ),
+              enabled: settings.blurRadius > 0,
               imageFilter: ImageFilter.blur(
                 sigmaX: settings.blurRadius,
                 sigmaY: settings.blurRadius,
@@ -286,6 +287,8 @@ class _MobileFace {
     required this.pad,
     required this.clock,
     required this.scale,
+    required this.scaleAlignment,
+    required this.detailsAbove,
     required this.tablet,
   });
 
@@ -294,14 +297,37 @@ class _MobileFace {
     ShellLockScreenSettings settings, {
     required bool padReserved,
   }) {
+    final style = settings.clockStyle;
     if (!isTablet(size)) {
-      final top = math.max(48.0, size.height * 0.25 - 96.0);
-      final height = math.min(250.0, size.height * 0.34);
+      final (top, height, alignment) = switch (style) {
+        LockClockStyle.classic => (
+          math.max(48.0, size.height * 0.25 - 96.0),
+          math.min(250.0, size.height * 0.34),
+          Alignment.center,
+        ),
+        LockClockStyle.editorial => (
+          math.max(78.0, size.height * 0.095),
+          math.min(365.0, size.height * 0.27),
+          Alignment.topLeft,
+        ),
+        LockClockStyle.stacked => (
+          math.max(82.0, size.height * 0.10),
+          math.min(410.0, size.height * 0.34),
+          Alignment.topCenter,
+        ),
+        LockClockStyle.compact || LockClockStyle.mono => (
+          math.max(92.0, size.height * 0.115),
+          math.min(340.0, size.height * 0.25),
+          Alignment.topCenter,
+        ),
+      };
       return _MobileFace._(
         area: Offset.zero & size,
         pad: null,
         clock: Rect.fromLTWH(0, top, size.width, height),
         scale: settings.clockScale,
+        scaleAlignment: alignment,
+        detailsAbove: style == LockClockStyle.classic ? _detailsAbove : 0.0,
         tablet: false,
       );
     }
@@ -312,6 +338,8 @@ class _MobileFace {
       clockX: settings.tabletClockX,
       clockY: settings.tabletClockY,
       scale: settings.tabletClockScale,
+      clockScale: settings.clockScale,
+      style: style,
     );
   }
 
@@ -322,6 +350,8 @@ class _MobileFace {
     required double clockX,
     required double clockY,
     required double scale,
+    double clockScale = 1.0,
+    LockClockStyle style = LockClockStyle.classic,
   }) {
     final third = size.width / 3;
     final pad = !padReserved
@@ -334,16 +364,40 @@ class _MobileFace {
         : padSide == LockPadSide.left
         ? Rect.fromLTRB(third, 0, size.width, size.height)
         : Rect.fromLTRB(0, 0, size.width - third, size.height);
-    final s = scale
+    final layoutScale = scale
         .clamp(
           ShellLockScreenSettings.minimumTabletClockScale,
           ShellLockScreenSettings.maximumTabletClockScale,
         )
         .toDouble();
-    final block = Size(
-      math.min(area.width, _tabletClockWidth),
-      math.min(250.0, size.height * 0.34),
-    );
+    final userScale = clockScale.clamp(0.65, 1.4).toDouble();
+    final s = layoutScale * userScale;
+    // Classic stretches its time upward above the box (reserve = block.height);
+    // the other faces fit all rows inside their box, so each gets a box sized
+    // to match Classic's visual footprint.
+    final block = switch (style) {
+      LockClockStyle.classic => Size(
+        math.min(area.width, _tabletClockWidth),
+        math.min(250.0, size.height * 0.34),
+      ),
+      LockClockStyle.editorial => Size(
+        math.min(area.width, 520.0),
+        math.min(360.0, size.height * 0.42),
+      ),
+      LockClockStyle.stacked => Size(
+        math.min(area.width, _tabletClockWidth),
+        math.min(370.0, size.height * 0.44),
+      ),
+      LockClockStyle.compact => Size(
+        math.min(area.width, 580.0),
+        math.min(340.0, size.height * 0.40),
+      ),
+      LockClockStyle.mono => Size(
+        math.min(area.width, 620.0),
+        math.min(340.0, size.height * 0.40),
+      ),
+    };
+    final detailsAbove = style == LockClockStyle.classic ? _detailsAbove : 0.0;
     final halfWidth = block.width * s / 2;
     final halfHeight = block.height * s / 2;
     final x = _within(
@@ -352,10 +406,10 @@ class _MobileFace {
       area.right - halfWidth,
     );
     // The lock glyph keeps the top; the date and battery row sit above
-    // the time.
+    // the time on the classic clock.
     final y = _within(
       clockY * size.height,
-      size.height / 16 + 30.0 + _detailsAbove * s + halfHeight,
+      size.height / 16 + 30.0 + detailsAbove * s + halfHeight,
       size.height * 0.95 - halfHeight,
     );
     return _MobileFace._(
@@ -367,6 +421,8 @@ class _MobileFace {
         height: block.height,
       ),
       scale: s,
+      scaleAlignment: Alignment.center,
+      detailsAbove: detailsAbove,
       tablet: true,
     );
   }
@@ -392,16 +448,23 @@ class _MobileFace {
   /// The PIN pad's third, when the lock keeps one.
   final Rect? pad;
 
-  /// The time block before [scale], which scales it about its centre.
+  /// The time block before [scale], which scales it about [scaleAlignment].
   final Rect clock;
   final double scale;
+  final Alignment scaleAlignment;
+  final double detailsAbove;
   final bool tablet;
 
-  double get clockBottom => clock.center.dy + clock.height * scale / 2;
+  double get clockBottom {
+    final anchorY = clock.top + clock.height * (scaleAlignment.y + 1.0) / 2.0;
+    return anchorY + (clock.bottom - anchorY) * scale;
+  }
 
   /// The top of the date and battery row above the time.
-  double get clockReach =>
-      clock.center.dy - clock.height * scale / 2 - _detailsAbove * scale;
+  double get clockReach {
+    final anchorY = clock.top + clock.height * (scaleAlignment.y + 1.0) / 2.0;
+    return anchorY - (anchorY - clock.top) * scale - detailsAbove * scale;
+  }
 
   /// Where notifications go, and whether that is above the clock. A
   /// phone's go under the clock, down to the fingerprint ring. A tablet's
@@ -451,7 +514,10 @@ class _LockClockBlock extends StatelessWidget {
   const _LockClockBlock({
     required this.clock,
     required this.desktop,
+    this.tablet = false,
+    this.style = LockClockStyle.classic,
     required this.scale,
+    this.scaleAlignment = Alignment.center,
     required this.showSystemStatus,
     this.caption,
     this.block,
@@ -464,7 +530,10 @@ class _LockClockBlock extends StatelessWidget {
 
   final HomeClockInfo clock;
   final bool desktop;
+  final bool tablet;
+  final LockClockStyle style;
   final double scale;
+  final Alignment scaleAlignment;
   final bool showSystemStatus;
 
   /// A line over the date.
@@ -484,41 +553,66 @@ class _LockClockBlock extends StatelessWidget {
         this.block ??
         Rect.fromLTRB(
           math.max(48.0, size.width * 0.065),
-          math.max(72.0, size.height * 0.22),
+          math.max(
+            72.0,
+            size.height * (style == LockClockStyle.classic ? 0.22 : 0.20),
+          ),
           size.width * 0.52,
-          math.max(72.0, size.height * 0.22) +
-              math.min(280.0, size.height * 0.36),
+          math.max(
+                72.0,
+                size.height * (style == LockClockStyle.classic ? 0.22 : 0.20),
+              ) +
+              (style == LockClockStyle.classic
+                  ? math.min(280.0, size.height * 0.36)
+                  : math.min(340.0, size.height * 0.44)),
         );
 
-    // Mobile stretches the time upward with the date on top, painted above
-    // the block, which reserves room for them.
-    final reserve = desktop ? 0.0 : block.height;
+    final effectiveAlignment = desktop
+        ? switch (style) {
+            LockClockStyle.editorial => Alignment.topLeft,
+            LockClockStyle.compact ||
+            LockClockStyle.mono => Alignment.centerLeft,
+            LockClockStyle.classic ||
+            LockClockStyle.stacked => Alignment.center,
+          }
+        : scaleAlignment;
+
+    // Mobile stretches the classic time upward with the date on top, painted
+    // above the block, which reserves room for them.
+    final reserve = desktop || style != LockClockStyle.classic
+        ? 0.0
+        : block.height;
+    final horizontalPadding = desktop
+        ? EdgeInsets.zero
+        : EdgeInsets.symmetric(
+            horizontal: !tablet && style == LockClockStyle.editorial
+                ? math.max(28.0, math.min(block.width, 640.0) * 0.065)
+                : 24.0,
+          );
     return Positioned(
       left: block.left,
       width: block.width,
       top: block.top - reserve,
       height: block.height + reserve,
       child: Padding(
-        padding: EdgeInsets.only(top: reserve),
+        padding: EdgeInsets.only(top: reserve) + horizontalPadding,
         child: Transform.scale(
-          alignment: Alignment.center,
+          alignment: effectiveAlignment,
           scale: scale,
-          child: Padding(
-            padding: desktop
-                ? EdgeInsets.zero
-                : const EdgeInsets.symmetric(horizontal: 24),
-            child: RepaintBoundary(
-              child: HomeClockWidget(
-                clock: clock,
-                showStatus: showSystemStatus,
-                timeStretch: desktop ? 1.0 : 2.0,
-                detailsAbove: !desktop,
-                dateColor: desktop
-                    ? ShellMediaColors.lightForegroundSecondary
-                    : ShellMediaColors.lightForeground,
-                caption: caption,
-                parts: parts,
-              ),
+          child: RepaintBoundary(
+            child: HomeClockWidget(
+              clock: clock,
+              style: style,
+              showStatus: showSystemStatus,
+              timeStretch: desktop ? 1.0 : 2.0,
+              detailsAbove: !desktop,
+              leftAligned: desktop,
+              centeredBlock: tablet,
+              dateColor: desktop
+                  ? ShellMediaColors.lightForegroundSecondary
+                  : ShellMediaColors.lightForeground,
+              caption: caption,
+              parts: parts,
             ),
           ),
         ),
@@ -663,18 +757,54 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
   ui.Image? _source;
   ui.Image? _mask;
   (double, Size)? _maskKey;
+  ui.Image? _shaderMask;
+  (double, double, double)? _shaderKey;
+  ShaderCallback? _shaderCallback;
   int _generation = 0;
 
   @override
   void dispose() {
     _generation++;
+    _clearShader();
     _source?.dispose();
     _mask?.dispose();
     super.dispose();
   }
 
+  void _clearShader() {
+    _shaderMask = null;
+    _shaderKey = null;
+    _shaderCallback = null;
+  }
+
+  ShaderCallback _shaderCallbackFor(
+    ui.Image mask,
+    double cover,
+    double tx,
+    double ty,
+  ) {
+    final key = (cover, tx, ty);
+    final cached = _shaderCallback;
+    if (cached != null && identical(_shaderMask, mask) && _shaderKey == key) {
+      return cached;
+    }
+    final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
+      ..setTranslationRaw(tx, ty, 0.0);
+    final shader = ImageShader(
+      mask,
+      TileMode.clamp,
+      TileMode.clamp,
+      matrix.storage,
+      filterQuality: FilterQuality.medium,
+    );
+    _shaderMask = mask;
+    _shaderKey = key;
+    return _shaderCallback = (_) => shader;
+  }
+
   void _forget() {
     _generation++;
+    _clearShader();
     _source?.dispose();
     _mask?.dispose();
     _source = null;
@@ -731,8 +861,12 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
       return;
     }
     setState(() {
-      _mask?.dispose();
+      final previous = _mask;
       _mask = result;
+      if (identical(_shaderMask, previous)) {
+        _clearShader();
+      }
+      previous?.dispose();
     });
   }
 
@@ -801,23 +935,16 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         if (mask == null) {
           return const SizedBox.shrink();
         }
-        final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
-          ..setTranslationRaw(
-            (size.width - source.width * cover) * (alignment.x + 1) / 2,
-            (size.height - source.height * cover) * (alignment.y + 1) / 2,
-            0.0,
-          );
+        final tx = (size.width - source.width * cover) * (alignment.x + 1) / 2;
+        final ty =
+            (size.height - source.height * cover) * (alignment.y + 1) / 2;
         return IgnorePointer(
-          child: ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (_) => ImageShader(
-              mask,
-              TileMode.clamp,
-              TileMode.clamp,
-              matrix.storage,
-              filterQuality: FilterQuality.medium,
+          child: RepaintBoundary(
+            child: ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: _shaderCallbackFor(mask, cover, tx, ty),
+              child: const _LockBackdrop(),
             ),
-            child: const _LockBackdrop(),
           ),
         );
       },
@@ -879,60 +1006,65 @@ class _LockNotifications extends ConsumerWidget {
           physics: const NeverScrollableScrollPhysics(),
           // Above the clock, the newest card sits next to it.
           reverse: above,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // The media card sits next to the clock.
-              if (media && !above)
-                _LockMediaCard(
-                  showDetails: !hidden,
-                  fade: fade,
-                  onOpen: () => onOpen(mediaPlayerOpenKey),
-                ),
-              for (final group in above ? groups.reversed : groups)
-                Padding(
-                  key: ValueKey(group.key),
-                  padding: EdgeInsets.fromLTRB(
-                    metrics.visual(MobileNotificationCard.horizontalMargin),
-                    0,
-                    metrics.visual(MobileNotificationCard.horizontalMargin),
-                    metrics.visual(MobileNotificationMetrics.rowSpacing),
+          child: BackdropGroup(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // The media card sits next to the clock.
+                if (media && !above)
+                  _LockMediaCard(
+                    showDetails: !hidden,
+                    fade: fade,
+                    onOpen: () => onOpen(mediaPlayerOpenKey),
                   ),
-                  // Swiped aside, it leaves the history; a swipe up still
-                  // opens the phone.
-                  child: Dismissible(
+                for (final group in above ? groups.reversed : groups)
+                  Padding(
                     key: ValueKey(group.key),
-                    direction: group.clearable
-                        ? MobileUiMetrics.notificationDismissDirection(context)
-                        : DismissDirection.none,
-                    confirmDismiss: (_) async {
-                      // The controller drops the rows when it can.
-                      notifications.dismissGroupFromHistory(group.key);
-                      return false;
-                    },
-                    child: _LockNotificationPress(
-                      onTap: () {
-                        ref.read(hapticsServiceProvider).pulse();
-                        onOpen(group.key);
+                    padding: EdgeInsets.fromLTRB(
+                      metrics.visual(MobileNotificationCard.horizontalMargin),
+                      0,
+                      metrics.visual(MobileNotificationCard.horizontalMargin),
+                      metrics.visual(MobileNotificationMetrics.rowSpacing),
+                    ),
+                    // Swiped aside, it leaves the history; a swipe up still
+                    // opens the phone.
+                    child: Dismissible(
+                      key: ValueKey(group.key),
+                      direction: group.clearable
+                          ? MobileUiMetrics.notificationDismissDirection(
+                              context,
+                            )
+                          : DismissDirection.none,
+                      confirmDismiss: (_) async {
+                        // The controller drops the rows when it can.
+                        notifications.dismissGroupFromHistory(group.key);
+                        return false;
                       },
-                      child: MobileNotificationCard(
-                        notification: group.newest.notification,
-                        group: group,
-                        interactive: false,
-                        previewMode: state.lockPreview,
-                        fade: fade,
+                      child: _LockNotificationPress(
+                        onTap: () {
+                          ref.read(hapticsServiceProvider).pulse();
+                          onOpen(group.key);
+                        },
+                        child: MobileNotificationCard(
+                          notification: group.newest.notification,
+                          group: group,
+                          interactive: false,
+                          previewMode: state.lockPreview,
+                          groupedBackdrop: true,
+                          fade: fade,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (media && above)
-                _LockMediaCard(
-                  showDetails: !hidden,
-                  fade: fade,
-                  onOpen: () => onOpen(mediaPlayerOpenKey),
-                ),
-            ],
+                if (media && above)
+                  _LockMediaCard(
+                    showDetails: !hidden,
+                    fade: fade,
+                    onOpen: () => onOpen(mediaPlayerOpenKey),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -976,6 +1108,7 @@ class _LockMediaCard extends ConsumerWidget {
         child: MobileMediaCard(
           playback: playback,
           showDetails: showDetails,
+          groupedBackdrop: true,
           fade: fade,
         ),
       ),

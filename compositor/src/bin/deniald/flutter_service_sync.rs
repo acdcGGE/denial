@@ -7,6 +7,7 @@ pub(super) fn synchronize_fingerprint_display_wake(
     scanouts: &[Scanout],
     scheduler: &output_scheduler::OutputScheduler,
     events: &mut RuntimeState,
+    now: Instant,
 ) {
     // Do not scan outputs or acquire the authentication mutex on unrelated
     // client/KMS wakes. Keep servicing every active unlock until it settles.
@@ -26,9 +27,7 @@ pub(super) fn synchronize_fingerprint_display_wake(
     let wake = events
         .authentication
         .as_ref()
-        .is_some_and(|authentication| {
-            authentication.advance_fingerprint_unlock(Instant::now(), outputs_ready)
-        });
+        .is_some_and(|authentication| authentication.advance_fingerprint_unlock(now, outputs_ready));
     if wake {
         events.fingerprint.authenticated_wake();
         events.note_user_activity();
@@ -84,7 +83,6 @@ pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
     info!(locked, "Denial native session security state changed");
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_clipboard(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -103,7 +101,6 @@ pub(super) fn synchronize_clipboard(
     runtime.publish_clipboard_state()
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_system_control_events(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -162,7 +159,9 @@ pub(super) fn synchronize_system_control_events(
                         system_controls::AudioRequest::RequestDevices => {
                             Some(SystemControlWaitKind::AudioDevices)
                         }
-                        system_controls::AudioRequest::SetLevel { .. }
+                        system_controls::AudioRequest::RequestInputs
+                        | system_controls::AudioRequest::Change(_)
+                        | system_controls::AudioRequest::SetLevel { .. }
                         | system_controls::AudioRequest::SetCallVolume(_)
                         | system_controls::AudioRequest::SetStreamLevel { .. }
                         | system_controls::AudioRequest::SetDevice { .. } => None,
@@ -203,7 +202,17 @@ pub(super) fn synchronize_system_control_events(
         }
     }
     if controls.take_event_signal() {
-        while let Some(event) = controls.try_event() {
+        while let Some(mut event) = controls.try_event() {
+            if let (
+                Some(wayland),
+                system_controls::SystemControlEvent::AudioStreams(streams)
+                | system_controls::SystemControlEvent::AudioInputs(
+                    system_controls::AudioInputState { streams, .. },
+                ),
+            ) = (events.wayland.as_ref(), &mut event)
+            {
+                wayland.name_stream_apps(streams);
+            }
             resolve_system_control_waits(&mut events.control.system_waits, &event);
             runtime.send_system_control_event(&event)?;
         }
@@ -211,10 +220,12 @@ pub(super) fn synchronize_system_control_events(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn expire_system_control_waits(events: &mut RuntimeState) {
-    let now = Instant::now();
     let pending = events.control.system_waits.len();
+    if pending == 0 {
+        return;
+    }
+    let now = Instant::now();
     for _ in 0..pending {
         let Some(wait) = events.control.system_waits.pop_front() else {
             break;
@@ -230,13 +241,13 @@ fn expire_system_control_waits(events: &mut RuntimeState) {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn resolve_system_control_waits(
     pending_waits: &mut VecDeque<PendingSystemControlWait>,
     update: &system_controls::SystemControlEvent,
 ) {
     let (kind, result) = match update {
-        system_controls::SystemControlEvent::CallVolume { .. } => return,
+        system_controls::SystemControlEvent::CallVolume { .. }
+        | system_controls::SystemControlEvent::AudioInputs(_) => return,
         system_controls::SystemControlEvent::AudioLevel {
             level,
             muted,
@@ -274,7 +285,9 @@ fn resolve_system_control_waits(
                 })).collect::<Vec<_>>(),
             }),
         ),
-        system_controls::SystemControlEvent::BrightnessLevel { monitor_id, level } => (
+        system_controls::SystemControlEvent::BrightnessLevel {
+            monitor_id, level, ..
+        } => (
             SystemControlWaitKind::Brightness(*monitor_id),
             json!({
                 "monitor_id": monitor_id,
@@ -295,7 +308,6 @@ fn resolve_system_control_waits(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_notification_events(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -350,7 +362,6 @@ pub(super) fn synchronize_notification_events(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_xembed_tray(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -388,7 +399,6 @@ pub(super) fn synchronize_xembed_tray(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_shell_keyboard(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -417,7 +427,24 @@ pub(super) fn synchronize_shell_keyboard(
         && !events.secure_session_locked()
         && let Some(service) = events.text_prediction.as_ref()
     {
-        service.ask(request);
+        let (xkb_layout, xkb_variant, languages) = events
+            .wayland
+            .as_ref()
+            .map(|frontend| {
+                let keyboard = frontend.settings.keyboard();
+                let (layout, variant) = keyboard
+                    .layouts
+                    .get(frontend.active_keyboard_layout)
+                    .map(|l| (l.layout.clone(), l.variant.clone()))
+                    .unwrap_or_else(|| ("us".to_owned(), String::new()));
+                (
+                    layout,
+                    variant,
+                    frontend.settings.active_prediction_languages(),
+                )
+            })
+            .unwrap_or_else(|| ("us".to_owned(), String::new(), vec!["en".to_owned()]));
+        service.ask(request, xkb_layout, xkb_variant, languages);
     }
     if let Some(prediction) = events.pending_text_prediction.take() {
         runtime.send_text_prediction(&prediction)?;
@@ -445,7 +472,6 @@ pub(super) fn synchronize_shell_keyboard(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn deliver_flutter_input_method_transactions(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -472,7 +498,6 @@ fn deliver_flutter_input_method_transactions(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn publish_software_keyboard_state(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &RuntimeState,

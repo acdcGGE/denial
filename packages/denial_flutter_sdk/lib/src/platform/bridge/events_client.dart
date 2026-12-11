@@ -180,6 +180,8 @@ final class BridgeEventsClient {
               contentPurpose: payload.contentPurpose,
               activationSerial: payload.activationSerial,
               inputMethod: payload.inputMethod,
+              textBeforeCursor: payload.textBeforeCursor,
+              textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
             ),
           );
         }
@@ -258,6 +260,18 @@ final class BridgeEventsClient {
   void publishPluginActions(int generation, List<Map<String, Object>> actions) {
     if (_context.useControlSocket) return;
     final bytes = _context.codec.encodePluginActionCatalog(generation, actions);
+    if (bytes != null) _context.sendWire(bytes);
+  }
+
+  void publishSettingsPages(String pagesJson) {
+    if (_context.useControlSocket) return;
+    final bytes = _context.codec.encodeSettingsPages(pagesJson);
+    if (bytes != null) _context.sendWire(bytes);
+  }
+
+  void publishWindowRules(String rulesJson) {
+    if (_context.useControlSocket) return;
+    final bytes = _context.codec.encodeWindowRules(rulesJson);
     if (bytes != null) _context.sendWire(bytes);
   }
 
