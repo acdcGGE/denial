@@ -618,7 +618,11 @@ rust_cross_env() {
   export CXXFLAGS_loongarch64_unknown_linux_gnu="--target=loongarch64-linux-gnu --sysroot=$SYSROOT"
   export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=clang++
   # __tls_get_addr 仅由 ld-linux 提供，必须忽略目标文件中的未定义符号
-  export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=loongarch64-linux-gnu -C link-arg=--sysroot=$SYSROOT -C link-arg=-fuse-ld=lld -C link-arg=-L$SYSROOT/usr/lib -C link-arg=-L$SYSROOT/lib -C link-arg=-Wl,-rpath-link,$SYSROOT/usr/lib -C link-arg=-Wl,--unresolved-symbols=ignore-in-object-files"
+  # sysroot 不一定带 GCC 运行时（crtbeginS.o / libgcc.a）；缺了 clang 就只能在
+  # 宿主上碰运气找交叉 GCC。打包的引擎 bundle 会自带该目录，这里显式 -B 指过去。
+  local gcc_dir=''
+  gcc_dir=$(ls -d "$SYSROOT"/usr/lib/gcc/loongarch64-linux-gnu/*/ 2>/dev/null | tail -1 || true)
+  export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=loongarch64-linux-gnu -C link-arg=--sysroot=$SYSROOT -C link-arg=-fuse-ld=lld ${gcc_dir:+-C link-arg=-B$gcc_dir} -C link-arg=-L$SYSROOT/usr/lib -C link-arg=-L$SYSROOT/lib -C link-arg=-Wl,-rpath-link,$SYSROOT/usr/lib -C link-arg=-Wl,--unresolved-symbols=ignore-in-object-files"
   export CARGO_TARGET_DIR=$RUST_TARGET_DIR
 }
 
