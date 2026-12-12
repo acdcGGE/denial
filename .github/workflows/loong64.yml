@@ -112,13 +112,13 @@ jobs:
             archlinux:base-devel \
             bash -lc '
               set -euo pipefail
-              # 容器以 root 运行，workspace 属主是 runner 用户，git 会拒绝读取仓库
-              git config --global --add safe.directory /workspace
               export RUSTUP_DIST_SERVER=https://static.rust-lang.org
               export RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
               pacman -Syu --noconfirm --needed \
                 clang lld llvm ninja gn pkgconf python curl unzip git rustup \
                 cmake nasm zstd libarchive file binutils flatbuffers jq
+              # 容器以 root 运行，workspace 属主是 runner 用户，git 会拒绝读取仓库
+              git config --global --add safe.directory /workspace
               ./contrib/loong64/build.sh all 2>&1 \
                 | tee /runner-temp/loong64-build.txt
               rm -f "$ENGINE_BUNDLE"
