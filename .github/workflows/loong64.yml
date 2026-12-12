@@ -34,7 +34,8 @@ jobs:
     timeout-minutes: 360
 
     env:
-      WORK_HOST: ${{ runner.temp }}/denial-loong64
+      # WORK_HOST 不能在这里用 ${{ runner.temp }}：runner 上下文在 job 级 env
+      # 不可用，会让整个 workflow 解析失败。各步骤直接用 $RUNNER_TEMP。
       ENGINE_BUNDLE_URL: ${{ inputs.engine_bundle_url || vars.DENIAL_LOONG64_ENGINE_BUNDLE_URL }}
       TOOL_DART_URL: https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.4/sdk/dartsdk-linux-x64-release.zip
 
@@ -104,6 +105,7 @@ jobs:
             -w /workspace \
             -e WORK=/runner-temp/denial-loong64 \
             -e ENGINE_BUNDLE="/runner-temp/$ENGINE_BUNDLE_NAME" \
+            -e ENGINE_BUNDLE_ALLOW_MISMATCH=1 \
             -e TOOL_DART_URL \
             -e JOBS=4 \
             -e PKGVER="$version" \
@@ -127,16 +129,16 @@ jobs:
         shell: bash
         run: |
           sudo chown -R "$(id -u):$(id -g)" \
-            "$GITHUB_WORKSPACE" "$WORK_HOST" 2>/dev/null || true
+            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/denial-loong64" 2>/dev/null || true
 
       - name: Collect the payload, packages and logs
         shell: bash
         run: |
           set -euo pipefail
           install -d -m 0755 "$RUNNER_TEMP/loong64-artifacts"
-          install -m 0644 "$WORK_HOST/denial-linux-loong64.tar.gz" \
+          install -m 0644 "$RUNNER_TEMP/denial-loong64/denial-linux-loong64.tar.gz" \
             "$RUNNER_TEMP/loong64-artifacts/"
-          install -m 0644 "$WORK_HOST"/pkgs/*.pkg.tar.zst \
+          install -m 0644 "$RUNNER_TEMP"/denial-loong64/pkgs/*.pkg.tar.zst \
             "$RUNNER_TEMP/loong64-artifacts/"
           install -m 0644 \
             "$RUNNER_TEMP/loong64-build.txt" \

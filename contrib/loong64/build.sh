@@ -722,9 +722,18 @@ stage_payload() {
   install -m644 "$DENIAL_ROOT/packaging/arch/outputs.conf" "$PAYLOAD/outputs.conf"
   [ -x "$TARGET_OUT/dartaotruntime" ] && \
     install -m755 "$TARGET_OUT/dartaotruntime" "$PAYLOAD/bin/"
-  # 引擎 .so 的 DT_NEEDED 是 libicuuc.so.80，宿主/目标系统只有 78，必须自带
+  # ICU 运行库必须自带：dartaotruntime 依赖 sysroot 里的 ICU 80，而引擎 .so 依赖
+  # 它构建时链接的 ICU 版本（sysroot 可为 76/78/80），宿主/目标系统都不保证有。
   for f in libicuuc.so.80.0.1 libicui18n.so.80.0.1 libicudata.so.80.0.1; do
     [ -f "$SYSROOT/usr/lib/$f" ] && install -m755 "$SYSROOT/usr/lib/$f" "$PAYLOAD/bundle/lib/"
+  done
+  local engine_so=$PAYLOAD/bundle/lib/libflutter_engine.so
+  local needed
+  needed=$(readelf -d "$engine_so" \
+    | sed -n 's/.*(NEEDED).*\[\(libicu[^]]*\)\]/\1/p')
+  for f in $needed; do
+    [ -f "$SYSROOT/usr/lib/$f" ] || die "sysroot 缺少引擎所需的 $f"
+    install -m755 "$SYSROOT/usr/lib/$f" "$PAYLOAD/bundle/lib/"
   done
 
   # Settings / Welcome、Polkit agent 与插件管理器命令：denial-apps 中
