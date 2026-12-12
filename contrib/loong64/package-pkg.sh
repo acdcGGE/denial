@@ -109,6 +109,19 @@ stage_engine() {
     die "缺少 ICU 80 库: $icuuc（请设置 SYSROOT，或先运行 build.sh engine）"
   fi
 
+  # 引擎实际链接的 ICU 版本可能不是 80（sysroot 里是 76/78 时会按 NEEDED 链接），
+  # 按 DT_NEEDED 把缺的 libicu* 一并分发，否则装到设备上会缺库启动失败。
+  local needed
+  needed=$(readelf -d "$ENGINE_OUT/libflutter_engine.so" \
+    | sed -n 's/.*(NEEDED).*\[\(libicu[^]]*\)\]/\1/p')
+  for f in $needed; do
+    if [ -f "$root/usr/lib/denial/flutter/lib/$f" ]; then
+      continue
+    fi
+    [ -f "$SYSROOT/usr/lib/$f" ] || die "sysroot 缺少引擎所需的 $f"
+    install -Dm755 "$SYSROOT/usr/lib/$f" "$root/usr/lib/denial/flutter/lib/$f"
+  done
+
   local share=$root/usr/share/denial/flutter-engine
   local engine_rev flutter_rev
   engine_rev=$(cat "$FLUTTER/bin/internal/engine.version")
