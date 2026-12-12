@@ -97,8 +97,20 @@ jobs:
           ENGINE_BUNDLE_NAME: ${{ steps.bundle.outputs.name }}
         run: |
           set -euo pipefail
-          version="$(git describe --tags --abbrev=0 --match 'v[0-9]*' \
-            | sed -e 's/^v//' -e 's/-loong64$//')"
+          # 版本号跟随上游 denialwm/denial 的最新发布，而不是本分支的 tag
+          version=""
+          if command -v gh >/dev/null 2>&1 && [ -n "${GH_TOKEN:-}" ]; then
+            version="$(gh api repos/denialwm/denial/releases/latest --jq .tag_name 2>/dev/null || true)"
+          fi
+          if [ -z "$version" ]; then
+            version="$(git ls-remote --tags --refs \
+              https://github.com/denialwm/denial 'v[0-9]*' \
+              | sed 's#.*refs/tags/v##' | sort -V | tail -1)"
+          fi
+          version="${version#v}"
+          version="${version%-loong64}"
+          [ -n "$version" ] || { echo "无法从上游解析版本号" >&2; exit 1; }
+          echo "包版本: $version"
           docker run --rm --name denial-loong64 \
             -v "$GITHUB_WORKSPACE:/workspace" \
             -v "$RUNNER_TEMP:/runner-temp" \
