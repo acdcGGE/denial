@@ -112,6 +112,8 @@ jobs:
             archlinux:base-devel \
             bash -lc '
               set -euo pipefail
+              # 容器以 root 运行，workspace 属主是 runner 用户，git 会拒绝读取仓库
+              git config --global --add safe.directory /workspace
               export RUSTUP_DIST_SERVER=https://static.rust-lang.org
               export RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
               pacman -Syu --noconfirm --needed \
