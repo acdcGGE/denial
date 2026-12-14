@@ -192,6 +192,9 @@ jobs:
           echo "使用构建 run: $run_id"
           gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --dir dist
+          # gh 会把 artifact 解到以 artifact 命名的子目录，这里摊平
+          find dist -mindepth 2 -type f -exec mv -f {} dist/ \;
+          find dist -mindepth 1 -type d -empty -delete
           rm -f dist/loong64-build.txt dist/loong64-packages.txt
           ls -lh dist
           echo "SOURCE_SHA=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)" >> "$GITHUB_ENV"
