@@ -199,6 +199,25 @@ jobs:
           ls -lh dist
           echo "SOURCE_SHA=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)" >> "$GITHUB_ENV"
 
+      - name: Verify the packaged engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libarchive-tools binutils
+          cd dist
+          echo "== 文件 =="
+          ls -lh
+          echo "== 引擎包内的 ICU 库与引擎 =="
+          eng="$(ls denial-flutter-engine-*-loong64.pkg.tar.zst)"
+          bsdtar tf "$eng" | grep -E "libicu.*[.]so|libflutter_engine[.]so$" || true
+          mkdir -p x
+          bsdtar xf "$eng" -C x
+          so="$(find x -name libflutter_engine.so -print -quit)"
+          [ -n "$so" ] || { echo "引擎包内没有 libflutter_engine.so" >&2; exit 1; }
+          file "$so"
+          readelf -d "$so" | grep -E "NEEDED|RUNPATH|SONAME" || true
+
       - name: Publish the assets
         env:
           GH_TOKEN: ${{ github.token }}
