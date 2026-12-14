@@ -30,11 +30,10 @@ concurrency:
 jobs:
   build:
     name: Cross-build the loongarch64 payload
+    # loong64-publish 分支只发布已有产物，不重新编译
+    if: github.ref_name != 'loong64-publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    # 推送到 loong64-release 分支时，本 job 会把包发布到对应的 Release
-    permissions:
-      contents: write
 
     env:
       # WORK_HOST 不能在这里用 ${{ runner.temp }}：runner 上下文在 job 级 env
@@ -170,13 +169,37 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 本地网络无法直连 Actions artifact（Azure Blob 不可达），需要包时把
-      # loong64-release 分支推一次，由 runner 直接把包发到 Release。
-      - name: Publish the packages to a release
-        if: github.ref_name == 'loong64-release'
-        shell: bash
+  # 本地网络无法直连 Actions artifact（Azure Blob 不可达），需要发版时推一次
+  # loong64-publish 分支：由 runner 取最近一次成功构建的产物，发到 Release。
+  publish:
+    name: Publish the packages to a release
+    if: github.ref_name == 'loong64-publish'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Download the latest successful build
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow loong64.yml \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          [ -n "$run_id" ] || { echo "找不到成功的 loong64 构建" >&2; exit 1; }
+          echo "使用构建 run: $run_id"
+          gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --dir dist
+          rm -f dist/loong64-build.txt dist/loong64-packages.txt
+          ls -lh dist
+          echo "SOURCE_SHA=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)" >> "$GITHUB_ENV"
+
+      - name: Publish the assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           set -euo pipefail
           # 上游的 release 目前都标成 prerelease，/releases/latest 会 404 并把
@@ -194,10 +217,10 @@ jobs:
           version="${version#v}"; version="${version%-loong64}"
           [ -n "$version" ] || { echo "无法从上游解析版本号" >&2; exit 1; }
           tag="v${version}-loong64"
-          echo "发布 $tag（源码 ${GITHUB_SHA}）"
+          echo "发布 $tag（源码 ${SOURCE_SHA}）"
 
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            cat > "$RUNNER_TEMP/notes.md" <<EOF
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            cat > notes.md <<EOF
           基于上游 Denial v${version} 的 loongarch64 交叉编译版本，引擎由 GitHub Actions 交叉编译产出。
 
           ## 包
@@ -216,16 +239,17 @@ jobs:
 
           ## 构建信息
 
-          - 源码提交：\`${GITHUB_SHA}\`
+          - 源码提交：\`${SOURCE_SHA}\`
           - 引擎：\`denial-flutter\` loong64 交叉编译产物，随包分发所需 ICU
           EOF
-            gh release create "$tag" \
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
               --title "denial ${version} · loongarch64 交叉编译" \
-              --notes-file "$RUNNER_TEMP/notes.md"
+              --notes-file notes.md
           fi
 
-          cd "$RUNNER_TEMP/loong64-artifacts"
-          rm -f loong64-build.txt loong64-packages.txt
+          cd dist
           sha256sum *.pkg.tar.zst *.tar.gz > SHA256SUMS
-          gh release upload "$tag" *.pkg.tar.zst *.tar.gz SHA256SUMS --clobber
-          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"'
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" \
+            *.pkg.tar.zst *.tar.gz SHA256SUMS --clobber
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) \(.state)"'
