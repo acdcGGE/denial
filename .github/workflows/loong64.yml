@@ -179,7 +179,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # 上游的 release 目前都标成 prerelease，/releases/latest 会 404 并把
+          # 错误 JSON 打到 stdout，所以取到的值必须校验成版本号才采用。
           version="$(gh api repos/denialwm/denial/releases/latest --jq .tag_name 2>/dev/null || true)"
+          case "$version" in
+            v[0-9]*) ;;
+            *) version="" ;;
+          esac
           if [ -z "$version" ]; then
             version="$(git ls-remote --tags --refs \
               https://github.com/denialwm/denial.git 'v*' \
