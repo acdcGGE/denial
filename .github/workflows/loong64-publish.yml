@@ -1,0 +1,94 @@
+name: Publish loongarch64 release
+
+# 把某次 loong64 构建 run 的产物（两个 pacman 包 + 原始发布目录）发布成 GitHub Release。
+# 用于本地网络无法直接下载 Actions artifact（Azure Blob 不可达）的场景：
+# 由 runner 拉取 artifact 后上传为 release 资产，本地再走 release 下载通道。
+run-name: Publish loongarch64 ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '产出 artifact 的 run id（Build Denial for loongarch64）'
+        required: true
+        type: string
+      tag:
+        description: '发布 tag，例如 v0.7.1-loong64'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish release assets
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
+          ls -lh dist/*
+          rm -f dist/loong64-build.txt dist/loong64-packages.txt
+          cat dist/loong64-packages.txt 2>/dev/null || true
+
+      - name: Create the release if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"; version="${version%-loong64}"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq .head_sha)"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，直接补充资产"
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          基于上游 Denial v${version} 的 loongarch64 交叉编译版本，引擎由 GitHub Actions 交叉编译产出。
+
+          ## 包
+
+          - \`denial-${version}-1-loong64.pkg.tar.zst\`：主包（包名 \`denial\`）
+          - 引擎包（包名 \`denial-flutter-engine\`）：Flutter 引擎与 Dart SDK
+          - \`denial-linux-loong64.tar.gz\`：不分发的原始发布目录，便于检查
+
+          ## 安装
+
+          \`\`\`bash
+          sudo pacman -U denial-flutter-engine-*-loong64.pkg.tar.zst denial-${version}-1-loong64.pkg.tar.zst
+          \`\`\`
+
+          从旧版升级时先退出 Denial 会话（切到 TTY），安装后重新登录。
+
+          ## 构建信息
+
+          - 源码提交：\`${sha}\`
+          - 构建 run：\`${RUN_ID}\`
+          - 引擎：\`denial-flutter\` loong64 交叉编译产物，随包分发所需 ICU
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "denial ${version} · loongarch64 交叉编译" \
+            --notes-file notes.md
+
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.pkg.tar.zst *.tar.gz > SHA256SUMS
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+            *.pkg.tar.zst *.tar.gz SHA256SUMS --clobber
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) \(.state)"'
