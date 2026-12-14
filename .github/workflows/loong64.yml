@@ -186,8 +186,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # 只发布分支的 run 没有 artifact，必须排除
           run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow loong64.yml \
-            --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+            --status success --limit 30 --json databaseId,headBranch \
+            --jq '[.[] | select(.headBranch != "loong64-publish")][0].databaseId')"
           [ -n "$run_id" ] || { echo "找不到成功的 loong64 构建" >&2; exit 1; }
           echo "使用构建 run: $run_id"
           gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha
