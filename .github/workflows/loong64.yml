@@ -32,6 +32,9 @@ jobs:
     name: Cross-build the loongarch64 payload
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    # 推送到 loong64-release 分支时，本 job 会把包发布到对应的 Release
+    permissions:
+      contents: write
 
     env:
       # WORK_HOST 不能在这里用 ${{ runner.temp }}：runner 上下文在 job 级 env
@@ -166,3 +169,57 @@ jobs:
           path: ${{ runner.temp }}/loong64-artifacts
           if-no-files-found: error
           retention-days: 14
+
+      # 本地网络无法直连 Actions artifact（Azure Blob 不可达），需要包时把
+      # loong64-release 分支推一次，由 runner 直接把包发到 Release。
+      - name: Publish the packages to a release
+        if: github.ref_name == 'loong64-release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(gh api repos/denialwm/denial/releases/latest --jq .tag_name 2>/dev/null || true)"
+          if [ -z "$version" ]; then
+            version="$(git ls-remote --tags --refs \
+              https://github.com/denialwm/denial.git 'v*' \
+              | sed 's#.*refs/tags/v##' | sort -V | tail -1)"
+          fi
+          version="${version#v}"; version="${version%-loong64}"
+          [ -n "$version" ] || { echo "无法从上游解析版本号" >&2; exit 1; }
+          tag="v${version}-loong64"
+          echo "发布 $tag（源码 ${GITHUB_SHA}）"
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/notes.md" <<EOF
+          基于上游 Denial v${version} 的 loongarch64 交叉编译版本，引擎由 GitHub Actions 交叉编译产出。
+
+          ## 包
+
+          - \`denial-${version}-1-loong64.pkg.tar.zst\`：主包（包名 \`denial\`）
+          - 引擎包（包名 \`denial-flutter-engine\`）：Flutter 引擎与 Dart SDK
+          - \`denial-linux-loong64.tar.gz\`：不分发的原始发布目录，便于检查
+
+          ## 安装
+
+          \`\`\`bash
+          sudo pacman -U denial-flutter-engine-*-loong64.pkg.tar.zst denial-${version}-1-loong64.pkg.tar.zst
+          \`\`\`
+
+          从旧版升级时先退出 Denial 会话（切到 TTY），安装后重新登录。
+
+          ## 构建信息
+
+          - 源码提交：\`${GITHUB_SHA}\`
+          - 引擎：\`denial-flutter\` loong64 交叉编译产物，随包分发所需 ICU
+          EOF
+            gh release create "$tag" \
+              --title "denial ${version} · loongarch64 交叉编译" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+          cd "$RUNNER_TEMP/loong64-artifacts"
+          rm -f loong64-build.txt loong64-packages.txt
+          sha256sum *.pkg.tar.zst *.tar.gz > SHA256SUMS
+          gh release upload "$tag" *.pkg.tar.zst *.tar.gz SHA256SUMS --clobber
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"'
