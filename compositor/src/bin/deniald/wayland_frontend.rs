@@ -186,6 +186,8 @@ mod input_source;
 mod layer_shell;
 #[path = "wayland_frontend/minimized.rs"]
 mod minimized;
+#[path = "wayland_frontend/rotation_hold.rs"]
+mod rotation_hold;
 #[path = "wayland_frontend/output_power.rs"]
 mod output_power;
 #[path = "wayland_frontend/pet.rs"]
@@ -686,6 +688,9 @@ pub(super) struct WaylandFrontend {
     /// last looked at which apps are on screen.
     charge_hold_dirty: bool,
     idle_inhibition_cached: bool,
+    /// An app holds idling off through the ScreenSaver or Inhibit portal
+    /// interfaces, which name no window.
+    portal_idle_inhibit: bool,
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,
