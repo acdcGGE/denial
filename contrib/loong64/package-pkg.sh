@@ -146,7 +146,7 @@ def sha256(path):
 
 manifest = json.load(open(template))
 manifest["package"]["architecture"] = "loongarch64"
-manifest["generation"] = "flutter-3.47.5-engine-" + engine_rev[:8] + "-denial-r1-loong64"
+manifest["generation"] = "flutter-3.50.3-engine-" + engine_rev[:8] + "-denial-r1-loong64"
 
 # 模板记录的是官方 x86_64 产物的哈希；loong64 包必须写回本次构建的真实值，
 # 否则包内 manifest 与实际引擎自相矛盾。
@@ -170,7 +170,7 @@ PY
   cat > /tmp/engine-build-info.md <<EOF
 # Denial Flutter Engine (loongarch64)
 
-- Flutter: 3.47.5 (denialwm/flutter \`$flutter_rev\`)
+- Flutter: 3.50.3 (denialwm/flutter \`$flutter_rev\`)
 - Engine revision: \`$engine_rev\`
 - ABI: \`$ABI\`
 - 构建方式: 交叉编译（x86-64 host），见 \`contrib/loong64/build.sh\`

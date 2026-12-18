@@ -23,7 +23,7 @@ SYSROOT_URL=https://<mirror>/...rootfs.tar.zst ./contrib/loong64/build.sh env  #
 ```
 
 引擎源码缺失时脚本会 clone 并 `gclient sync -D`；host 需 `flatc`。
-Dart 3.13.4 由脚本下载，仅供 `pub`。
+Dart 3.14.3 由脚本下载，仅供 `pub`。
 
 ## 使用
 

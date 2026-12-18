@@ -12,6 +12,7 @@
 #   SYSROOT_URL    sysroot 压缩包地址     (SYSROOT 不存在时自动下载)
 #   FLUTTER        denialwm/flutter 检出  (默认 $WORK/flutter，不存在时自动 clone)
 #   FLUTTER_URL    flutter 仓库地址       (默认 https://github.com/acdcGGE/denial-flutter.git)
+#   FLUTTER_REF    flutter 分支/tag      (默认 denial/loong64-3.50.3)
 #   GN             gn 可执行文件         (默认 PATH 中的 gn)
 #   JOBS           并行度                (默认 16)
 #   ENGINE_BUNDLE  预构建引擎包          (目录、tar 包或 URL；设置后跳过引擎编译)
@@ -32,6 +33,7 @@ else
   FLUTTER=${FLUTTER:-$WORK/flutter}
 fi
 FLUTTER_URL=${FLUTTER_URL:-https://github.com/acdcGGE/denial-flutter.git}
+FLUTTER_REF=${FLUTTER_REF:-denial/loong64-3.50.3}
 GN=${GN:-gn}
 JOBS=${JOBS:-16}
 
@@ -110,7 +112,7 @@ EOF
   ensure_rust_target
 
   if [ ! -d "$FLUTTER/engine/src" ]; then
-    git clone --depth 1 -b loong64-cross-build "$FLUTTER_URL" "$FLUTTER"
+    git clone --depth 1 -b "$FLUTTER_REF" "$FLUTTER_URL" "$FLUTTER"
     if command -v gclient >/dev/null; then
       # 生成 .gclient（仓库本身不含）：solution 为仓库根，依赖路径才与上游一致
       local rev
@@ -476,7 +478,7 @@ ensure_tool_dart() {
   if [ ! -x "$dartsdk/bin/dart" ]; then
     mkdir -p "$WORK/tool-dart-sdk"
     local zip=$WORK/tool-dart.zip
-    local url=${TOOL_DART_URL:-https://storage.flutter-io.cn/dart-archive/channels/stable/release/3.13.4/sdk/dartsdk-linux-x64-release.zip}
+    local url=${TOOL_DART_URL:-https://storage.flutter-io.cn/dart-archive/channels/stable/release/3.14.3/sdk/dartsdk-linux-x64-release.zip}
     if command -v aria2c >/dev/null; then
       aria2c -x4 -s4 -o tool-dart.zip -d "$WORK" "$url"
     else
@@ -528,11 +530,11 @@ ensure_icu80() {
     ln -sfn libicudata.so.80.0.1 libicudata.so.80 && ln -sfn libicudata.so.80 libicudata.so )
 }
 
-# 应用 pubspec 固定 Flutter 3.47.5；检出提交在 tag 之后时 SDK 会自报 dev 版本，
-# 需要把 version 与缓存元数据钉回 3.47.5，否则 pub 版本求解直接失败
+# 应用 pubspec 固定 Flutter 3.50.3；检出提交在 tag 之后时 SDK 会自报 dev 版本，
+# 需要把 version 与缓存元数据钉回 3.50.3，否则 pub 版本求解直接失败
 ensure_flutter_version() {
-  echo 3.47.5 > "$FLUTTER/version"
-  git -C "$FLUTTER" tag -f 3.47.5 >/dev/null 2>&1 || true
+  echo 3.50.3 > "$FLUTTER/version"
+  git -C "$FLUTTER" tag -f 3.50.3 >/dev/null 2>&1 || true
   local json=$FLUTTER/bin/cache/flutter.version.json
   if [ -f "$json" ]; then
     python3 - "$json" <<'PY'
@@ -540,8 +542,8 @@ import json, sys
 path = sys.argv[1]
 with open(path) as handle:
     data = json.load(handle)
-data["frameworkVersion"] = "3.47.5"
-data["flutterVersion"] = "3.47.5"
+data["frameworkVersion"] = "3.50.3"
+data["flutterVersion"] = "3.50.3"
 with open(path, "w") as handle:
     json.dump(data, handle, indent=2)
     handle.write("\n")
@@ -550,7 +552,7 @@ PY
 }
 
 stage_tool() {
-  log "准备 flutter 工具链（Dart 3.13.4 + 引擎自建 dartvm）"
+  log "准备 flutter 工具链（Dart 3.14.3 + 引擎自建 dartvm）"
   ensure_tool_dart
   local dartsdk=$WORK/tool-dart-sdk/dart-sdk
 
