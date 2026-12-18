@@ -39,7 +39,7 @@ jobs:
       # WORK_HOST 不能在这里用 ${{ runner.temp }}：runner 上下文在 job 级 env
       # 不可用，会让整个 workflow 解析失败。各步骤直接用 $RUNNER_TEMP。
       ENGINE_BUNDLE_URL: ${{ inputs.engine_bundle_url || vars.DENIAL_LOONG64_ENGINE_BUNDLE_URL }}
-      TOOL_DART_URL: https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.4/sdk/dartsdk-linux-x64-release.zip
+      TOOL_DART_URL: https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.3/sdk/dartsdk-linux-x64-release.zip
 
     steps:
       - name: Check out the pushed commit
