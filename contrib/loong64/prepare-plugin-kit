@@ -26,7 +26,7 @@ def digest(file):
 COMPILER_INPUTS = [
     'gen_snapshot', 'font-subset', 'impellerc', 'icudtl.dat',
     'flutter_patched_sdk', 'flutter_linux', 'libflutter_linux_gtk.so',
-    'shader_lib', 'gen/const_finder.dart.snapshot',
+    'shader_lib',
 ]
 
 
@@ -79,44 +79,6 @@ def prune_compiled_tool_dependency(package):
     (package / 'lib').mkdir(exist_ok=True)
 
 
-def ensure_const_finder(flutter, engine, host_dartvm):
-    """Compile const_finder with a host VM; the target out only has a simulator VM."""
-    target = engine / 'gen/const_finder.dart.snapshot'
-    if target.exists():
-        return
-    if host_dartvm is None or not Path(host_dartvm).is_file():
-        raise SystemExit('gen/const_finder.dart.snapshot is missing; pass --host-dartvm')
-    # The engine workspace resolves its packages from the repository root, which
-    # this cross build never ran `pub get` for. Build the minimal package map
-    # const_finder needs from the vendored path dependencies that exist.
-    entries = {}
-    current = None
-    for line in (flutter / 'pubspec.yaml').read_text().splitlines():
-        match = re.match(r'^  ([A-Za-z0-9_]+):\s*$', line)
-        if match:
-            current = match.group(1)
-            continue
-        match = re.match(r'^    path:\s*(\S+)\s*$', line)
-        if match and current:
-            entries[current] = match.group(1).lstrip('./')
-            current = None
-    entries['const_finder'] = 'tools/const_finder'
-    packages = []
-    for name, relative in sorted(entries.items()):
-        full = flutter / relative
-        if full.is_dir():
-            packages.append({'name': name, 'rootUri': full.as_uri(),
-                             'packageUri': 'lib/', 'languageVersion': '3.13'})
-    config = flutter / 'tools/const_finder/.dart_tool/package_config.json'
-    config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(json.dumps({'configVersion': 2, 'packages': packages}, indent=2) + '\n')
-    subprocess.run([
-        str(host_dartvm), '--deterministic', f'--packages={config}',
-        '--snapshot=gen/const_finder.dart.snapshot', '--snapshot-kind=kernel',
-        '../../tools/const_finder/bin/main.dart', '--help',
-    ], cwd=engine, check=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--denial-root', type=Path, required=True)
@@ -142,7 +104,6 @@ def main():
     if not version_file.is_file():
         parser.error(f'Flutter version metadata is missing: {version_file}')
     version = json.loads(version_file.read_text())
-    ensure_const_finder(flutter, engine, args.host_dartvm)
     dart = args.dart or (flutter / 'bin/cache/dart-sdk/bin/dart')
     dart_sdk = flutter / 'bin/cache/dart-sdk'
     dart_version = (dart_sdk / 'version').read_text().strip()
@@ -270,8 +231,6 @@ exec "$dart" --packages="$packages" "$snapshot" \\
     for path in ['shader_lib', 'font-subset', 'impellerc', 'icudtl.dat']:
         link(target_engine / path,
              sdk / f'bin/cache/artifacts/engine/{args.platform}' / path)
-    link(target_engine / 'gen/const_finder.dart.snapshot',
-         sdk / f'bin/cache/artifacts/engine/{args.platform}/const_finder.dart.snapshot')
     files = {str(file.relative_to(output)): digest(file)
              for file in sorted(output.rglob('*')) if file.is_file() and not file.is_symlink()}
     links = {str(file.relative_to(output)): os.readlink(file)
