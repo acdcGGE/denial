@@ -1,8 +1,16 @@
 diff --git a/libraries/denial-plugins/src/builder.rs b/libraries/denial-plugins/src/builder.rs
-index b4373d8..24f2892 100644
+index b4373d8..9d61207 100644
 --- a/libraries/denial-plugins/src/builder.rs
 +++ b/libraries/denial-plugins/src/builder.rs
-@@ -145,7 +145,7 @@ pub fn build(
+@@ -90,7 +90,6 @@ pub fn compiler_fingerprint(
+         "impellerc",
+         "flutter_patched_sdk",
+         "shader_lib",
+-        "gen/const_finder.dart.snapshot",
+         "icudtl.dat",
+     ] {
+         include(&format!("engine/{name}"), &output.join(name), digests)?;
+@@ -145,7 +144,7 @@ pub fn build(
      progress: &dyn Fn(&str),
  ) -> Result<Map> {
      validate_id(id)?;
