@@ -201,6 +201,13 @@ environment:
 YAML
     printf '// Stub for devtools_shared\nlibrary devtools_shared;\n' > "$dev/lib/devtools_shared.dart"
   fi
+  # dart_sdk 的 copy_prebuilt_devtools 会把 devtools/web 复制进 SDK，目录缺失时
+  # copy_tree.py 直接失败（CIPD 钩子同样被跳过）。
+  local devweb=$FLUTTER/engine/src/flutter/third_party/dart/third_party/devtools/web
+  if [ ! -d "$devweb" ]; then
+    mkdir -p "$devweb"
+    : > "$devweb/.keep"
+  fi
 }
 
 stage_engine() {
@@ -236,8 +243,19 @@ stage_engine() {
   # Dart 的 loong64 支持在 dartdev 里引用了 hooks_runner 不存在的 linuxLoong64，
   # dartdev（dart pub）的快照因此编不出来，设备端插件构建需要它。
   local dart_repo=$FLUTTER/engine/src/flutter/third_party/dart
+  # Dart 3.14.3（Flutter 3.50.3 钉住的版本）上游没有 LoongArch64 后端，
+  # 补丁由 dart-loong64/sdk 的 loong64-3.13.4 后端变基而来，随 flutter 检出携带。
+  local dart_loong_patch=$FLUTTER/patches/dart/0001-add-loongarch64-support.patch
+  if [ -f "$dart_loong_patch" ] && \
+     ! git -C "$dart_repo" apply --reverse --check "$dart_loong_patch" >/dev/null 2>&1; then
+    git -C "$dart_repo" apply "$dart_loong_patch" || die "应用 dart loong64 补丁失败"
+  fi
+  # 3.13 时代的 dart 检出用下面两个小补丁；3.14 移植补丁已覆盖同样的修复，
+  # 因此只在能干净应用时才打（否则视为已被覆盖）。
   if git -C "$dart_repo" rev-parse --git-dir >/dev/null 2>&1 && \
      ! git -C "$dart_repo" apply --reverse --check \
+       "$DENIAL_ROOT/contrib/loong64/dart-dartdev-loong64.patch" >/dev/null 2>&1 && \
+     git -C "$dart_repo" apply --check \
        "$DENIAL_ROOT/contrib/loong64/dart-dartdev-loong64.patch" >/dev/null 2>&1; then
     git -C "$dart_repo" apply "$DENIAL_ROOT/contrib/loong64/dart-dartdev-loong64.patch"
   fi
@@ -245,6 +263,8 @@ stage_engine() {
   local native_repo=$dart_repo/third_party/pkg/native
   if git -C "$native_repo" rev-parse --git-dir >/dev/null 2>&1 && \
      ! git -C "$native_repo" apply --reverse --check \
+       "$DENIAL_ROOT/contrib/loong64/dart-code-assets-loong64.patch" >/dev/null 2>&1 && \
+     git -C "$native_repo" apply --check \
        "$DENIAL_ROOT/contrib/loong64/dart-code-assets-loong64.patch" >/dev/null 2>&1; then
     git -C "$native_repo" apply "$DENIAL_ROOT/contrib/loong64/dart-code-assets-loong64.patch"
   fi
@@ -273,13 +293,18 @@ stage_engine() {
   cp "$DENIAL_ROOT/contrib/loong64/flutter_tools-pubspec_overrides.yaml" \
      "$FLUTTER/packages/flutter_tools/pubspec_overrides.yaml"
 
-  # host 编译所需的 Vulkan 头文件来自 sysroot；ICU 头文件不要在此覆盖，
-  # 必须与 host sysroot 中的 libicuuc（系统 ICU）版本一致，否则符号命名空间
-  # （icu_XX）不匹配导致 dartvm/dartaotruntime 链接失败。
+  # host 编译所需的 Vulkan 头文件来自 sysroot。ICU 统一用检出内的 ICU 80 头文件：
+  # 引擎源码里有 `#include "third_party/icu/source/common/unicode/udata.h"` 这类写法，
+  # 其内部的 `"unicode/utypes.h"` 会退化到系统 ICU（78，旧头文件），缺少
+  # U_LIFETIME_BOUND 等宏而编译失败；ensure_icu80 装进 sysroot 的也是 ICU 80 库，
+  # 头文件与库必须同版本。
   mkdir -p "$WORK/host-deps/include"
   ln -sfn "$SYSROOT/usr/include/vulkan"   "$WORK/host-deps/include/vulkan"
   ln -sfn "$SYSROOT/usr/include/vk_video" "$WORK/host-deps/include/vk_video"
   rm -f "$WORK/host-deps/include/unicode"
+  ln -sfn "$ENGINE_SRC/flutter/third_party/icu/source/common/unicode" \
+          "$WORK/host-deps/include/unicode"
+  export CPATH=$WORK/host-deps/include
 
   # 引擎默认从 CIPD 下载 clang；离线/受限网络下回退到系统仓库的 clang
   local bt=$ENGINE_SRC/flutter/buildtools/linux-x64/clang/bin
@@ -292,10 +317,31 @@ stage_engine() {
 
   mkdir -p "$TARGET_OUT" "$HOST_OUT"
   ensure_icu80
-  sed "s|@SYSROOT@|$SYSROOT|g" \
-      "$DENIAL_ROOT/contrib/loong64/args/denial_linux_loong64_release.args.gn" > "$TARGET_OUT/args.gn"
-  sed "s|@SYSROOT@|$SYSROOT|g" \
-      "$DENIAL_ROOT/contrib/loong64/args/denial_host_release.args.gn" > "$HOST_OUT/args.gn"
+
+  # GN 的修订参数（engine_version/content_hash/skia_version/dart_version）由
+  # flutter/tools/gn 从各仓库 HEAD 现算；这里绕过了 tools/gn，同样从检出取值，
+  # 免得模板里的版本号与引擎包锁文件（loong64-SOURCE_LOCK.json）漂移。
+  local engine_ver content_hash skia_ver dart_ver
+  engine_ver=$(tr -d '[:space:]' < "$FLUTTER/bin/internal/engine.version")
+  content_hash=$( cd "$FLUTTER" && bin/internal/content_aware_hash.sh )
+  skia_ver=$(git -C "$ENGINE_SRC/flutter/third_party/skia" rev-parse HEAD)
+  dart_ver=$(git -C "$ENGINE_SRC/flutter/third_party/dart" rev-parse HEAD)
+  [ -n "$engine_ver" ] && [ -n "$content_hash" ] && \
+    [ -n "$skia_ver" ] && [ -n "$dart_ver" ] || \
+    die "无法从检出计算 GN 修订参数（engine=$engine_ver hash=$content_hash skia=$skia_ver dart=$dart_ver）"
+
+  render_args() {
+    sed -e "s|@SYSROOT@|$SYSROOT|g" \
+        -e "s|@ENGINE_VERSION@|$engine_ver|g" \
+        -e "s|@CONTENT_HASH@|$content_hash|g" \
+        -e "s|@SKIA_VERSION@|$skia_ver|g" \
+        -e "s|@DART_VERSION@|$dart_ver|g" \
+        -e "s|@DART_VERIFICATION_HASH@|${dart_ver:0:10}|g" "$1"
+  }
+  render_args "$DENIAL_ROOT/contrib/loong64/args/denial_linux_loong64_release.args.gn" \
+    > "$TARGET_OUT/args.gn"
+  render_args "$DENIAL_ROOT/contrib/loong64/args/denial_host_release.args.gn" \
+    > "$HOST_OUT/args.gn"
 
   ( cd "$ENGINE_SRC"
     "$GN" gen "$TARGET_OUT" --root=. --script-executable="$(command -v python3)"
@@ -324,10 +370,25 @@ stage_engine() {
     die "目标 Dart SDK 构建失败: $TARGET_OUT/dart-sdk"
 
   # dds/dartdev 的 AOT snapshot 与 SDK API 不匹配，属于已知无害失败
+  # 宿主工具链接的是宿主 sysroot 里的系统 ICU（78），头文件必须同版本；
+  # 检出内的 ICU 80 头文件只用于 loong64 引擎。这层 shim 让 `unicode/utypes.h`
+  # 落回系统头，并补上 ICU 80 头文件里才有的 U_LIFETIME_BOUND 宏。
+  rm -f "$WORK/host-deps/include/unicode"
+  mkdir -p "$WORK/host-deps/include/unicode"
+  cat > "$WORK/host-deps/include/unicode/utypes.h" <<'ICU_SHIM'
+#include "/usr/include/unicode/utypes.h"
+#ifndef U_LIFETIME_BOUND
+#define U_LIFETIME_BOUND
+#endif
+ICU_SHIM
   CPATH=$WORK/host-deps/include ninja -C "$HOST_OUT" -k 0 -j"$JOBS" \
       dart_sdk flutter/sky/packages/sky_engine:sky_engine \
       flutter_patched_sdk/platform_strong.dill gen_snapshot impellerc \
       flutter/shell/platform/linux:publish_headers_linux || true
+  # 恢复 loong64 引擎用的 ICU 80 头文件（重复执行 stage 时保持一致）
+  rm -rf "$WORK/host-deps/include/unicode"
+  ln -sfn "$ENGINE_SRC/flutter/third_party/icu/source/common/unicode" \
+          "$WORK/host-deps/include/unicode"
   [ -x "$HOST_OUT/dartvm" ] || die "host 引擎构建失败"
 
   prepare_engine_view

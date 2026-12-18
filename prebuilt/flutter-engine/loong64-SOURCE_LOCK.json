@@ -2,16 +2,16 @@
   "schema_version": 1,
   "flutter": {
     "repository": "https://github.com/acdcGGE/denial-flutter.git",
-    "branch": "loong64-cross-build",
-    "revision": "1d27c4b08abe44c94694e49e3edb9b0b393780d9",
-    "upstream_revision": "9ce0c93a1acd6f7faae154837b3a5be8c63a73e1",
-    "engine_revision": "9ce0c93a1acd6f7faae154837b3a5be8c63a73e1",
-    "content_hash": "cfee4a3e4d26710e3ead11f5ca62bca2e9783f80"
+    "branch": "denial/loong64-3.50.3",
+    "revision": "8487b9f614e7e77b5baeb5c42841bc3d5f6ff0b0",
+    "upstream_revision": "166b273c3001a6a4debfdb305c083b7a1e9a0732",
+    "engine_revision": "95122026668d749d712dbdb069255e7385e5029f",
+    "content_hash": "9e1d94b0b2f22a4884e9e531a1f7b674994c2912"
   },
   "skia": {
-    "repository": "https://skia.googlesource.com/skia.git",
-    "revision": "8df24be66531469e576a806749a0202ae26b8d08",
-    "upstream_revision": "8df24be66531469e576a806749a0202ae26b8d08"
+    "repository": "https://github.com/google/skia",
+    "revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba",
+    "upstream_revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba"
   },
   "depot_tools": {
     "repository": "https://gitee.com/mirrors_chromium_googlesource/depot_tools.git",

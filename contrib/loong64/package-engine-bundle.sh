@@ -68,7 +68,9 @@ done
 [ -d "$TARGET_OUT/flutter_patched_sdk" ] || die "缺少 flutter_patched_sdk"
 [ -d "$TARGET_OUT/flutter_linux" ] || die "缺少 flutter_linux 头文件"
 [ -d "$TARGET_OUT/gen/dart-pkg/sky_engine" ] || die "缺少 gen/dart-pkg/sky_engine"
-[ -f "$TARGET_OUT/gen/const_finder.dart.snapshot" ] || die "缺少 const_finder 快照"
+# Flutter 3.50 起 font-subset 不再依赖 const_finder 快照，缺失不再视为错误
+[ -f "$TARGET_OUT/gen/const_finder.dart.snapshot" ] || \
+  printf '注意: 检出中没有 gen/const_finder.dart.snapshot（3.50 起不再需要）\n'
 [ -f "$TARGET_OUT/dart-sdk/lib/core/core.dart" ] || die "缺少目标 Dart SDK"
 [ -x "$HOST_OUT/dartvm" ] || die "缺少宿主 dartvm"
 [ -x "$HOST_OUT/gen_snapshot_product_linux_loong64" ] || \
