@@ -3,10 +3,10 @@
   "flutter": {
     "repository": "https://github.com/acdcGGE/denial-flutter.git",
     "branch": "denial/loong64-3.50.3",
-    "revision": "8487b9f614e7e77b5baeb5c42841bc3d5f6ff0b0",
+    "revision": "f408e8c224622083410fbe71763a660726727644",
     "upstream_revision": "166b273c3001a6a4debfdb305c083b7a1e9a0732",
     "engine_revision": "95122026668d749d712dbdb069255e7385e5029f",
-    "content_hash": "9e1d94b0b2f22a4884e9e531a1f7b674994c2912"
+    "content_hash": "622020237406bc4f4fe4552f3bad4dad38de724c"
   },
   "skia": {
     "repository": "https://github.com/google/skia",
