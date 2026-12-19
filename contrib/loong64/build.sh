@@ -301,7 +301,7 @@ stage_engine() {
   mkdir -p "$WORK/host-deps/include"
   ln -sfn "$SYSROOT/usr/include/vulkan"   "$WORK/host-deps/include/vulkan"
   ln -sfn "$SYSROOT/usr/include/vk_video" "$WORK/host-deps/include/vk_video"
-  rm -f "$WORK/host-deps/include/unicode"
+  rm -rf "$WORK/host-deps/include/unicode"
   ln -sfn "$ENGINE_SRC/flutter/third_party/icu/source/common/unicode" \
           "$WORK/host-deps/include/unicode"
   export CPATH=$WORK/host-deps/include
@@ -373,7 +373,7 @@ stage_engine() {
   # 宿主工具链接的是宿主 sysroot 里的系统 ICU（78），头文件必须同版本；
   # 检出内的 ICU 80 头文件只用于 loong64 引擎。这层 shim 让 `unicode/utypes.h`
   # 落回系统头，并补上 ICU 80 头文件里才有的 U_LIFETIME_BOUND 宏。
-  rm -f "$WORK/host-deps/include/unicode"
+  rm -rf "$WORK/host-deps/include/unicode"
   mkdir -p "$WORK/host-deps/include/unicode"
   cat > "$WORK/host-deps/include/unicode/utypes.h" <<'ICU_SHIM'
 #include "/usr/include/unicode/utypes.h"
