@@ -383,7 +383,8 @@ stage_engine() {
 ICU_SHIM
   CPATH=$WORK/host-deps/include ninja -C "$HOST_OUT" -k 0 -j"$JOBS" \
       dart_sdk flutter/sky/packages/sky_engine:sky_engine \
-      flutter_patched_sdk/platform_strong.dill gen_snapshot impellerc \
+      flutter_patched_sdk/platform_strong.dill gen_snapshot \
+      gen_snapshot_product_linux_loong64 impellerc \
       flutter/shell/platform/linux:publish_headers_linux || true
   # 恢复 loong64 引擎用的 ICU 80 头文件（重复执行 stage 时保持一致）
   rm -rf "$WORK/host-deps/include/unicode"
