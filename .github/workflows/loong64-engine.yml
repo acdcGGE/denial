@@ -22,7 +22,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: denial-loong64-builder
+  group: denial-loong64-builder-ci
   cancel-in-progress: false
 
 jobs:
