@@ -27,6 +27,8 @@ export 'src/models/denial_cursor_state.dart'
     show DenialCursorState, DenialCursorStateKind;
 export 'src/models/denial_drag_icon.dart'
     show DenialDragIcon, DenialDragIconUpdate;
+export 'src/models/denial_split_divider.dart'
+    show DenialSplitAxis, DenialSplitDirection, DenialSplitDivider;
 export 'src/models/denial_window.dart'
     show
         DenialClientTexture,
@@ -37,6 +39,24 @@ export 'src/models/denial_window.dart'
         DenialWindowOpacityClass;
 export 'src/models/denial_pet.dart'
     show DenialPet, DenialPetHold, DenialWindowHold;
+export 'src/models/denial_widget.dart'
+    show
+        DenialWidget,
+        DenialWidgetAxis,
+        DenialWidgetCatalogChangedEvent,
+        DenialWidgetEvent,
+        DenialWidgetGestureRegion,
+        DenialWidgetInstanceSpec,
+        DenialWidgetLaunchSpec,
+        DenialWidgetPreviewFailedEvent,
+        DenialWidgetPreviewReadyEvent,
+        DenialWidgetSize,
+        DenialWidgetSourceConnectedEvent,
+        DenialWidgetSourceDisconnectedEvent,
+        DenialWidgetState,
+        DenialWidgetStatus,
+        WidgetCatalogEntry,
+        WidgetProviderDescriptor;
 export 'src/models/denial_window_event.dart'
     show
         DenialWindowActionEvent,

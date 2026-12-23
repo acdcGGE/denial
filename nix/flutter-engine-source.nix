@@ -99,6 +99,23 @@ let
         preInstall = (oldAttrs.preInstall or "") + ''
           cp $out/out/host_release/args.gn $out/denial-args.gn
         '';
+        # Flutter 3.50's clang roll links libunwind by name beside its own
+        # libc++. nixpkgs puts its own clang in buildtools, whose runtime is
+        # libgcc, and clang refuses libgcc with libunwind (#456); libgcc's
+        # unwinder serves the engine, as it did before 3.50.
+        preConfigure = (oldAttrs.preConfigure or "") + ''
+          substituteInPlace src/build/config/compiler/BUILD.gn \
+            --replace-fail '"--unwindlib=libunwind"' '"--unwindlib=libgcc"'
+          # Dart 3.14 snapshots programs whose main file is generated (dart2js),
+          # and names it to its kernel compiler as a path under the source root.
+          # nixpkgs builds into $out, outside that root, so the compiler
+          # searches the whole filesystem after it (#490).
+          for snapshot in aot_snapshot application_snapshot; do
+            substituteInPlace src/flutter/third_party/dart/utils/$snapshot.gni \
+              --replace-fail '"--filesystem-root=" + rebase_path("//", root_build_dir),' \
+                '"--filesystem-root=" + rebase_path("//", root_build_dir), "--filesystem-root=/",'
+          done
+        '';
         nativeBuildInputs = (oldAttrs.nativeBuildInputs or [ ]) ++ [ engineCcache ];
         preBuild = (oldAttrs.preBuild or "") + engineCcacheSetup;
         postBuild = ''

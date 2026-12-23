@@ -37,6 +37,29 @@ pub(super) fn synchronize_fingerprint_display_wake(
     }
 }
 
+/// The encrypted home the PIN just unlocked: the person's settings reload as
+/// a live edit does, the session's programs start, their shortcuts and
+/// window placements are read, and Welcome starts if it never ran.
+pub(super) fn read_unlocked_home(
+    runtime: &flutter_runtime::FlutterRuntime,
+    events: &mut RuntimeState,
+) {
+    events.home_unlock_pending = false;
+    info!("the encrypted home is unlocked; reading the person's files");
+    events.settings_external_change_pending = true;
+    super::session_activation::start_unlocked_session();
+    if let Some(mut engine) = events.frontend_mut().read_unlocked_home() {
+        engine.set_plugin_actions(&events.plugin_actions);
+        events.native_escape_shortcut = engine;
+    }
+    if let Some(arguments) = super::welcome::launch_arguments()
+        && let Err(error) =
+            runtime.start_startup_application(arguments, "org.denialwm.Welcome.desktop")
+    {
+        warn!(%error, "could not start Welcome");
+    }
+}
+
 pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
     let locked = events
         .authentication
@@ -68,6 +91,7 @@ pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
         events.pending_shell_actions.clear();
         events.plugin_actions.pending.clear();
     } else {
+        events.home_unlock_pending |= super::authentication::home_key::take_unlocked();
         // Fingerprint authentication can succeed without keyboard or pointer
         // activity. Wake idle-blanked outputs and restart the idle deadlines
         // before allowing the unlocked session to accept input.
@@ -93,10 +117,18 @@ pub(super) fn synchronize_clipboard(
         wayland_frontend::cancel_clipboard_captures(events);
     }
     if locked {
+        wayland_frontend::cancel_primary_copy(events);
+        if let Some(frontend) = events.wayland.as_mut() {
+            frontend.clear_primary_selection_tracker();
+        }
+        events.pending_flutter_paste = None;
         events.clipboard.take_actions();
     } else {
         let actions = events.clipboard.take_actions();
         wayland_frontend::apply_clipboard_actions(events, actions);
+        if let Some(text) = events.pending_flutter_paste.take() {
+            let _ = runtime.flutter_paste_text(&text)?;
+        }
     }
     runtime.publish_clipboard_state()
 }
@@ -220,8 +252,17 @@ pub(super) fn synchronize_system_control_events(
             }
         }
     }
+    let mut audio_activity = None;
     if controls.take_event_signal() {
         while let Some(mut event) = controls.try_event() {
+            if let system_controls::SystemControlEvent::AudioActivity(activity) = &mut event {
+                if let Some(wayland) = events.wayland.as_ref() {
+                    wayland.name_stream_apps(&mut activity.playing);
+                    wayland.name_stream_apps(&mut activity.recording);
+                }
+                audio_activity = Some(std::mem::take(activity));
+                continue;
+            }
             if let (
                 Some(wayland),
                 system_controls::SystemControlEvent::AudioStreams(streams)
@@ -235,6 +276,9 @@ pub(super) fn synchronize_system_control_events(
             resolve_system_control_waits(&mut events.control.system_waits, &event);
             runtime.send_system_control_event(&event)?;
         }
+    }
+    if let Some(activity) = audio_activity {
+        events.set_audio_activity(activity);
     }
     Ok(())
 }
@@ -266,7 +310,8 @@ fn resolve_system_control_waits(
 ) {
     let (kind, result) = match update {
         system_controls::SystemControlEvent::CallVolume { .. }
-        | system_controls::SystemControlEvent::AudioInputs(_) => return,
+        | system_controls::SystemControlEvent::AudioInputs(_)
+        | system_controls::SystemControlEvent::AudioActivity(_) => return,
         system_controls::SystemControlEvent::AudioLevel {
             level,
             muted,
@@ -430,6 +475,26 @@ pub(super) fn synchronize_xembed_tray(
     Ok(())
 }
 
+/// Mints the XDG activation tokens the shell asked for, so an app it asks to
+/// show itself (a tray click) may take the focus.
+pub(super) fn synchronize_activation_tokens(
+    runtime: &mut flutter_runtime::FlutterRuntime,
+    events: &mut RuntimeState,
+) -> Result<(), Box<dyn Error>> {
+    let requests = runtime.drain_activation_token_requests().collect::<Vec<_>>();
+    if requests.is_empty() || events.secure_session_locked() {
+        return Ok(());
+    }
+    let Some(frontend) = events.wayland.as_mut() else {
+        return Ok(());
+    };
+    for id in requests {
+        let token = frontend.create_launch_activation_token();
+        runtime.send_activation_token(id, &token)?;
+    }
+    Ok(())
+}
+
 pub(super) fn synchronize_shell_keyboard(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -486,7 +551,45 @@ pub(super) fn synchronize_shell_keyboard(
     // router used by libinput; there is no separate text-delivery path.
     let mut flush_wayland_clients = false;
     for command in commands {
-        let delivered = wayland_frontend::dispatch_shell_keyboard(events, &command);
+        let flutter_target = events
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_frontend::WaylandFrontend::text_input_targets_flutter);
+        let delivered = match (&command, flutter_target) {
+            (wire::KeyboardCommand::Copy, true) => {
+                if !events.secure_session_locked()
+                    && let Some(selected) = runtime.flutter_copy_selection()
+                {
+                    let _ = events.clipboard.set_text(&selected);
+                    true
+                } else {
+                    false
+                }
+            }
+            (wire::KeyboardCommand::Cut, true) => {
+                if !events.secure_session_locked()
+                    && let Some(selected) = runtime.flutter_cut_selection()?
+                {
+                    let _ = events.clipboard.set_text(&selected);
+                    true
+                } else {
+                    false
+                }
+            }
+            (wire::KeyboardCommand::Paste, true) => {
+                if !events.secure_session_locked()
+                    && let Some(text) = events.clipboard.current_text()
+                {
+                    runtime.flutter_paste_text(&text)?
+                } else {
+                    false
+                }
+            }
+            (wire::KeyboardCommand::SelectAll, true) => {
+                !events.secure_session_locked() && runtime.flutter_select_all()?
+            }
+            _ => wayland_frontend::dispatch_shell_keyboard(events, &command),
+        };
         flush_wayland_clients |= delivered;
         if !delivered {
             warn!(
@@ -495,7 +598,19 @@ pub(super) fn synchronize_shell_keyboard(
             );
         }
     }
-    // Shell-keyboard text committed to a Flutter editor.
+    // Shell-keyboard text committed to a Flutter editor, or a Copy/Cut that
+    // updated clipboard state.
+    if let Some((generation, snapshot)) = runtime.take_text_input_state() {
+        if events
+            .wayland
+            .as_mut()
+            .is_some_and(|frontend| frontend.observe_flutter_text_editor(generation, snapshot))
+        {
+            events.scene_sync.mark_dirty();
+        }
+        publish_software_keyboard_state(runtime, events)?;
+    }
+    synchronize_clipboard(runtime, events)?;
     deliver_flutter_input_method_transactions(runtime, events)?;
     if flush_wayland_clients && let Some(frontend) = events.wayland.as_mut() {
         frontend.display_handle.flush_clients()?;

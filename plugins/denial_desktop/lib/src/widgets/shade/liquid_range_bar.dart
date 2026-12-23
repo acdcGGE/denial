@@ -22,7 +22,10 @@ import 'shade_reference_geometry.dart';
 /// shade reveals the bar the level pours up from empty.
 ///
 /// Without a [value], nothing reports the level: the bar shows empty and
-/// dimmed, reads as unavailable and takes no input.
+/// dimmed, reads as unavailable and takes no input but a long press.
+///
+/// A finger held still on the bar is a long press: [onLongPress] runs and
+/// the level stays where it was.
 class LiquidRangeBar extends StatefulWidget {
   const LiquidRangeBar({
     super.key,
@@ -32,6 +35,7 @@ class LiquidRangeBar extends StatefulWidget {
     required this.onChanged,
     required this.onChangeEnd,
     this.onChangeStart,
+    this.onLongPress,
     this.iconScale = 1,
     this.valueText,
   });
@@ -42,6 +46,7 @@ class LiquidRangeBar extends StatefulWidget {
   final ValueChanged<double> onChanged;
   final ValueChanged<double> onChangeEnd;
   final VoidCallback? onChangeStart;
+  final VoidCallback? onLongPress;
   final double iconScale;
 
   /// What a level reads as to a screen reader; a percentage without it.
@@ -160,18 +165,20 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   Widget build(BuildContext context) {
     final theme = ShellTheme.of(context);
     final colors = context.shellColors;
+    final available = widget.value != null;
+    Color dim(Color color) =>
+        available ? color : color.withValues(alpha: color.a * 0.45);
     final palette = _LiquidBarColors(
-      track: theme.cardColor(widget.trackColor),
-      rim: colors.hairlineSoft,
-      fill: theme.accent,
-      ink: colors.panelText,
-      inkOnFill: theme.accentPalette.onPrimary,
+      track: dim(theme.cardColor(widget.trackColor)),
+      rim: dim(colors.hairlineSoft),
+      fill: dim(theme.accent),
+      ink: dim(colors.panelText),
+      inkOnFill: dim(theme.accentPalette.onPrimary),
     );
     String read(double value) =>
         widget.valueText?.call(value) ?? '${(value * 100).round()}%';
     final level = _motion.target;
     final media = MediaQuery.of(context);
-    final available = widget.value != null;
     final bar = LayoutBuilder(
       builder: (context, constraints) {
         final height = constraints.maxHeight;
@@ -190,6 +197,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
               behavior: HitTestBehavior.opaque,
               dragStartBehavior: DragStartBehavior.down,
               onTapUp: (details) => _tapped(details, height),
+              onLongPress: widget.onLongPress,
               onVerticalDragStart: _dragStarted,
               onVerticalDragUpdate: (details) => _dragUpdated(details, height),
               onVerticalDragEnd: (_) => _dragEnded(),
@@ -225,11 +233,18 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
       },
     );
     if (!available) {
+      final dimmed = IgnorePointer(child: bar);
       return Semantics(
         slider: true,
         enabled: false,
         value: context.l10n.commonUnavailable,
-        child: IgnorePointer(child: Opacity(opacity: 0.45, child: bar)),
+        child: widget.onLongPress == null
+            ? dimmed
+            : GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onLongPress: widget.onLongPress,
+                child: dimmed,
+              ),
       );
     }
     return Semantics(
@@ -576,19 +591,18 @@ class _LiquidBarPainter extends CustomPainter {
         iconCentre - Offset(iconPainter.width, iconPainter.height) / 2,
       );
       if (grabbed > 0.02) {
-        final label = _text(number, 14, ink);
+        // Quantize fade alpha to keep the glyph cache bounded while avoiding
+        // saveLayer-overlap direct-draw fallbacks.
+        final alpha = grabbed >= 1
+            ? 1.0
+            : (grabbed * 16).round().clamp(1, 16) / 16.0;
+        final labelColor = alpha >= 1.0
+            ? ink
+            : ink.withValues(alpha: ink.a * alpha);
+        final label = _text(number, 14, labelColor);
         final labelOffset =
             numberCentre - Offset(label.width, label.height) / 2;
-        if (grabbed >= 1) {
-          label.paint(canvas, labelOffset);
-        } else {
-          canvas.saveLayer(
-            (labelOffset & label.size).inflate(2),
-            Paint()..color = Color.fromRGBO(0, 0, 0, grabbed),
-          );
-          label.paint(canvas, labelOffset);
-          canvas.restore();
-        }
+        label.paint(canvas, labelOffset);
       }
       canvas.restore();
     }

@@ -15,6 +15,13 @@ and validates the user's output configuration, locates the packaged Flutter
 bundle, discovers an available user-session lifecycle, and starts
 .BR deniald (1).
 .PP
+A boot animation still on screen keeps the FIFO
+.IR /run/boot-animation ,
+locked while it shows. Before the first start of
+.BR deniald ,
+the launcher writes to it to ask for the animation's end and waits for the
+lock, two seconds at most.
+.PP
 Display-manager session entries invoke this command directly. On systems with
 an active systemd user manager, Denial activates its packaged
 .B denial-session.target
@@ -102,6 +109,14 @@ Declarative system output configuration used when no per-user source exists.
 Denial writes display changes to the state file below. A later change to this
 source replaces that writable state.
 .TP
+.I /etc/denial/outputs.conf.d/*.conf
+Drop-ins merged into the system output configuration in C collation order,
+for example a device's panel mode beside the packaged file. A drop-in replaces
+what the files before it say about each output it names (its position, mode,
+scale, transform, scrolling axis, and disabled or VRR entries) and the
+primary, system_bar and maximize_padding it sets. A change to a drop-in
+replaces the writable state like a change to the file itself.
+.TP
 .I $XDG_CONFIG_HOME/denial/outputs.conf
 Per-user output configuration. An ordinary writable file is used directly for
 backward compatibility. A symbolic link or read-only file, including a Home
@@ -114,6 +129,21 @@ changes persist while the declarative source is unchanged. If
 .B XDG_STATE_HOME
 is unset, the default is
 .IR ~/.local/state .
+.TP
+.I $XDG_CONFIG_DIRS/denial/settings.json
+System settings defaults with the same schema, normally
+.IR /etc/xdg/denial/settings.json ;
+the first one found is used. They lie over the shell's and Denial's own
+defaults, and the user's settings document is layered over all of them: it
+holds only the values that differ from them.
+.TP
+.I $XDG_RUNTIME_DIR/denial/settings.json
+The effective settings of the running session, every default included,
+rewritten with each change. Programs that read Denial's settings read them
+here.
+.TP
+.I $XDG_STATE_HOME/denial/shell-settings-defaults.json
+The defaults the shell declared, kept for the start of the next session.
 .TP
 .I $XDG_CONFIG_HOME/denial/settings.json
 Rust-managed per-user settings document. The Settings application submits

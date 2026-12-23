@@ -624,6 +624,9 @@ pub struct IdlePolicy {
     manually_blanked: bool,
     /// When the dark screen locks, while `lock_after_screen_off` counts.
     screen_off_lock_at: Option<Instant>,
+    /// When an inhibition that lasts only while something keeps happening
+    /// ends unless it happens again: idling is looked at again then.
+    inhibition_lapses_at: Option<Instant>,
     phone: Option<PhoneScreen>,
 }
 
@@ -643,6 +646,7 @@ impl Default for IdlePolicy {
             blanked_outputs: BTreeSet::new(),
             manually_blanked: false,
             screen_off_lock_at: None,
+            inhibition_lapses_at: None,
             phone: None,
         }
     }
@@ -853,6 +857,12 @@ impl IdlePolicy {
 
     /// Hold automatic sleep off, or let it come again. Sleep that the
     /// inactivity already earned comes at the next evaluation once released.
+    /// An inhibition holds only until `at` unless renewed, as a moving
+    /// full-screen window's does: the policy looks again then.
+    pub fn inhibition_lapses_at(&mut self, at: Option<Instant>) {
+        self.inhibition_lapses_at = at;
+    }
+
     pub fn set_suspend_inhibited(&mut self, inhibited: bool) {
         self.suspend_inhibited = inhibited;
     }
@@ -916,12 +926,21 @@ impl IdlePolicy {
         }
 
         let phone = self.phone_output();
-        if !self.dpms_triggered
+        let dpms_due = self
+            .configuration
+            .dpms_timeout
+            .is_some_and(|timeout| elapsed >= timeout);
+        let suspend_due = !self.suspend_inhibited
+            && !self.suspend_triggered
             && self
-                .configuration
-                .dpms_timeout
-                .is_some_and(|timeout| elapsed >= timeout)
-        {
+                .effective_suspend_timeout()
+                .is_some_and(|timeout| elapsed >= timeout);
+        let can_suspend = suspend_due
+            && (phone.is_none()
+                || !outputs
+                    .clone()
+                    .any(|(output, powered)| Some(output) == phone && powered));
+        if !self.dpms_triggered && (dpms_due || can_suspend) {
             self.dpms_triggered = true;
             // The phone's panel keeps its own clock beside a desk.
             for (output, powered) in outputs.clone().filter(|(output, _)| Some(*output) != phone) {
@@ -937,16 +956,13 @@ impl IdlePolicy {
             }
         }
 
-        // If display-off and suspend share a threshold, give the compositor
+        // If display-off and suspend share a threshold, or display-off is
+        // disabled so suspend blanks the outputs first, give the compositor
         // one dispatch boundary to commit DPMS before logind suspends.
         // Beside a desk, nothing suspends while a screen is still lit.
         if actions.power_requests.is_empty()
             && (phone.is_none() || !outputs.clone().any(|(_, powered)| powered))
-            && !self.suspend_inhibited
-            && !self.suspend_triggered
-            && self
-                .effective_suspend_timeout()
-                .is_some_and(|timeout| elapsed >= timeout)
+            && suspend_due
         {
             self.suspend_triggered = true;
             actions.suspend = true;
@@ -969,10 +985,10 @@ impl IdlePolicy {
             (Some(idle), Some(phone)) => Some(idle.min(phone)),
             (idle, phone) => idle.or(phone),
         };
-        match (idle, self.screen_off_lock_at) {
-            (Some(idle), Some(lock)) => Some(idle.min(lock)),
-            (idle, lock) => idle.or(lock),
-        }
+        [idle, self.screen_off_lock_at, self.inhibition_lapses_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn next_idle_deadline(&self) -> Option<Instant> {

@@ -12,6 +12,7 @@ import '../features/default_shell/panel_composition.dart';
 import '../state/desktop_window_switcher.dart';
 import '../state/desktop_visibility.dart';
 import '../state/input_deck.dart';
+import '../state/osk_split.dart';
 import '../state/reference_shell_metrics.dart';
 
 import 'package:denial_flutter_sdk/state.dart';
@@ -87,9 +88,14 @@ class _DesktopInputLayoutPublisherState
     );
     ref.watch(
       shellSettingsProvider.select(
-        (settings) => (settings.overlays.launcher, settings.overlays.dashboard),
+        (settings) => (
+          settings.overlays.launcher,
+          settings.overlays.dashboard,
+          settings.overlays.openOverFullscreen,
+        ),
       ),
     );
+    ref.watch(oskSplitProvider);
     ref.watch(desktopLauncherProvider);
     ref.watch(desktopWindowFrameProvider);
     ref.watch(deskDisplayLayoutProvider);
@@ -165,12 +171,19 @@ class _DesktopInputLayoutPublisherState
       final deckActive =
           !shell.locked && ref.read(inputDeckProvider).activeOutput != null;
       final desktop = ref.read(desktopWorkspaceProvider);
-      final panelSwipes = desktop.overviewActive
+      final overlays = ref.read(shellSettingsProvider).overlays;
+      final panelOutput = displayLayout?.systemBarOutput;
+      // Same rule as the hover strips in DesktopPanelOverlay.
+      final edgesResting =
+          desktop.overviewActive ||
+          (!overlays.openOverFullscreen &&
+              desktop.showsFullscreenOn(panelOutput?.monitorId));
+      final panelSwipes = edgesResting
           ? (launcher: null, dashboard: null)
           : DesktopMetrics.panelSwipes(
               viewSize,
-              outputRect: displayLayout?.systemBarOutput?.logicalRect,
-              overlays: ref.read(shellSettingsProvider).overlays,
+              outputRect: panelOutput?.logicalRect,
+              overlays: overlays,
               hasLauncher: ref.read(desktopLauncherProvider) != null,
             );
       final source = _DesktopInputLayoutSource(
@@ -197,6 +210,7 @@ class _DesktopInputLayoutPublisherState
               ? 0.0
               : ref.read(referenceShellProvider.notifier).edgePanelProgress,
           shortcuts: shell.oskShortcuts,
+          split: ref.read(oskSplitProvider),
         ),
         panelSwipes: panelSwipes,
       );
@@ -230,6 +244,7 @@ class _DesktopInputLayoutPublisherState
             progress: source.softwareKeyboard.progress,
             scrollStripVisible: source.softwareKeyboard.visible,
             shortcuts: source.softwareKeyboard.shortcuts,
+            split: source.softwareKeyboard.split,
           )
         : const <Rect>[];
 
@@ -307,12 +322,27 @@ class _DesktopInputLayoutPublisherState
     // Hover panels must not take pointer ownership of the whole scene. Changing
     // ownership while leaving a hot edge can synthesize another edge enter and
     // make the launcher repeatedly open and close over client windows.
-    if (!interactions.capturesFullScene) {
-      for (final popup in popupSurfaces) {
-        shellRegions = _subtractFromAll(shellRegions, popup.geometry!);
+    void addChildRegion(Rect region) {
+      final clipped = region.intersect(canvas);
+      if (clipped.isEmpty) {
+        return;
       }
+      if (phoneRect == null) {
+        shellRegions.add(clipped);
+      } else {
+        shellRegions.addAll(_subtractFromAll(<Rect>[clipped], phoneRect));
+      }
+    }
+
+    if (!interactions.capturesFullScene) {
       for (final surface in backgroundLayerSurfaces) {
         subtractSurfaceTree(surface);
+      }
+      // Bars and the desktop are drawn above background layers and below
+      // every window and popup: what covers them takes their presses.
+      interactions.childRegionsBelowWindows.forEach(addChildRegion);
+      for (final popup in popupSurfaces) {
+        shellRegions = _subtractFromAll(shellRegions, popup.geometry!);
       }
       for (final placement in placements) {
         final visualContentRect = placement.contentRect;
@@ -383,17 +413,7 @@ class _DesktopInputLayoutPublisherState
       }
       shellRegions.addAll(frameRegions);
     }
-    for (final region in interactions.childRegions) {
-      final clipped = region.intersect(canvas);
-      if (clipped.isEmpty) {
-        continue;
-      }
-      if (phoneRect == null) {
-        shellRegions.add(clipped);
-      } else {
-        shellRegions.addAll(_subtractFromAll(<Rect>[clipped], phoneRect));
-      }
-    }
+    interactions.childRegionsAboveWindows.forEach(addChildRegion);
     if (!interactions.capturesFullScene) {
       // Top and overlay layer surfaces are painted above Flutter's normal
       // desktop controls, so they also outrank child shell hit regions.
@@ -779,7 +799,13 @@ class _DesktopInputLayoutSource {
   final DisplayLayout? displayLayout;
   final Rect? phoneRect;
   final DesktopWindowLayout windowLayout;
-  final ({bool enabled, bool visible, double progress, bool shortcuts})
+  final ({
+    bool enabled,
+    bool visible,
+    double progress,
+    bool shortcuts,
+    bool split,
+  })
   softwareKeyboard;
   final ({DesktopPanelSwipe? launcher, DesktopPanelSwipe? dashboard})
   panelSwipes;

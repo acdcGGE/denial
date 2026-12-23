@@ -31,6 +31,7 @@ import 'desktop_covered_outputs.dart';
 import 'desktop_held_layers.dart';
 import 'desktop_home_layout.dart';
 import 'desktop_minimize_layer_handoff.dart';
+import 'desktop_panel_edges.dart';
 import 'desktop_panel_overlay.dart';
 import 'desktop_pixel_alignment.dart';
 import 'desktop_scene_layers.dart';
@@ -233,7 +234,8 @@ _DesktopHomeSceneLayout _layoutDesktopHome({
       items: <DesktopHomeLayoutItem>[
         for (final placement in outputWindows)
           // A plugin's frame is scaled with its window as one picture, so
-          // the whole frame keeps its shape.
+          // the whole frame keeps its shape. The desktop's own frame takes
+          // nothing inside the window: it is all content.
           if (DesktopMetrics.customWindowFrame)
             DesktopHomeLayoutItem(
               id: _desktopHomeWindowKey(placement.objectId),
@@ -245,9 +247,6 @@ _DesktopHomeSceneLayout _layoutDesktopHome({
               id: _desktopHomeWindowKey(placement.objectId),
               contentAspectRatio:
                   placement.contentRect.width / placement.contentRect.height,
-              frameInset: placement.serverSideDecorated
-                  ? DesktopMetrics.frameBorderOn(placement.monitorId)
-                  : 0.0,
             ),
       ],
     );
@@ -279,7 +278,6 @@ class DesktopScene extends ConsumerStatefulWidget {
     required this.closeEffect,
     required this.minimizedWindowPlacement,
     required this.panelTravel,
-    required this.panelDurationScale,
     required this.windowSwitcher,
     required this.displayLayout,
     required this.showFrameTimingOverlay,
@@ -318,7 +316,6 @@ class DesktopScene extends ConsumerStatefulWidget {
   final DesktopWindowCloseEffect closeEffect;
   final MinimizedWindowPlacement minimizedWindowPlacement;
   final double panelTravel;
-  final double panelDurationScale;
   final DesktopWindowSwitcherState? windowSwitcher;
   final DisplayLayout? displayLayout;
   final bool showFrameTimingOverlay;
@@ -390,6 +387,7 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
   // Overview and restore move minimized windows between sibling scene planes.
   // Retain the whole frame subtree so its position and opacity tweens survive.
   final Map<int, GlobalKey> _windowFrameKeys = <int, GlobalKey>{};
+  final DesktopPanelEdgePointer _panelEdgePointer = DesktopPanelEdgePointer();
   final DesktopWindowRevealMountRegistry _windowRevealRegistry =
       DesktopWindowRevealMountRegistry();
   late final DesktopMinimizeLayerHandoffController _minimizeLayerHandoff;
@@ -711,15 +709,15 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
               null,
         ),
       );
+      final closesInOverview = oldWidget.desktop.isInOverview(window.objectId);
       _closingWindows[closeId] = ClosingDesktopWindow(
         id: closeId,
         window: window,
         frame: frame,
-        frameMargins:
-            placement.fullscreen &&
-                !oldWidget.desktop.isInOverview(window.objectId)
-            ? EdgeInsets.zero
-            : placement.drawnFrameMargins(transformed: true),
+        framed:
+            !(placement.fullscreen && !closesInOverview) &&
+            placement.drawsServerFrame(transformed: true),
+        frameMargins: placement.frameMargins,
         maximized: placement.maximized,
         effect: widget.closeEffect,
         outputClip: outputClip,
@@ -1107,6 +1105,33 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
             switcher: windowSwitcher,
           );
 
+    Widget popupSurface(DenialWindow popup, Rect geometry) {
+      return RetainedAnimatedPositioned(
+        key: ValueKey<String>('desktop-popup-surface-${popup.objectId}'),
+        duration: reduceMotion ? Duration.zero : Motion.inputMethodPopup,
+        curve: Motion.standard,
+        rect: geometry,
+        child: DesktopVisibilityTransition(
+          child: IgnorePointer(
+            child: WindowSurfaceTree(
+              window: popup,
+              includePopups: true,
+              presentationScale: desktopOutputPixelGridForMonitor(
+                displayLayout,
+                popup.monitorId,
+              )?.scale,
+              pixelGridOrigin:
+                  desktopOutputPixelGridForMonitor(
+                    displayLayout,
+                    popup.monitorId,
+                  )?.logicalRect.topLeft ??
+                  Offset.zero,
+            ),
+          ),
+        ),
+      );
+    }
+
     final planes = Stack(
       fit: StackFit.expand,
       children: [
@@ -1189,6 +1214,24 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                   surfacePlane(ShellSurfaceLayer.desktopControls),
                 ],
               ),
+              // Above the bars and below the windows, which cover it.
+              _ShellOutputScale(
+                key: const ValueKey<String>('desktop-panel-edge-triggers'),
+                viewSize: viewSize,
+                displayLayout: displayLayout,
+                outputRect: shellOutputRect,
+                builder: (viewSize, shellOutputRect, _) =>
+                    DesktopPanelEdgeTriggers(
+                      overWindows: false,
+                      pointer: _panelEdgePointer,
+                      viewSize: viewSize,
+                      shellOutputRect: shellOutputRect,
+                      shellMonitorId: displayLayout?.systemBarOutput?.monitorId,
+                      onOpenLauncher: onOpenLauncher,
+                      onOpenDashboard: onOpenDashboard,
+                      onSchedulePanelClose: onSchedulePanelClose,
+                    ),
+              ),
               if (windowSwitcher != null)
                 DesktopWindowSwitcherBackdrop(
                   switcher: windowSwitcher,
@@ -1264,53 +1307,31 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                 viewSize: viewSize,
                 displayLayout: displayLayout,
                 outputRect: shellOutputRect,
-                builder: (viewSize, shellOutputRect) => DesktopPanelOverlay(
-                  viewSize: viewSize,
-                  shellOutputRect: shellOutputRect,
-                  panelTravel: widget.panelTravel,
-                  panelDurationScale: widget.panelDurationScale,
-                  applicationSearchFocusNode: applicationSearchFocusNode,
-                  onOpenLauncher: onOpenLauncher,
-                  onDismissPanel: onDismissPanel,
-                  onOpenDashboard: onOpenDashboard,
-                  onOpenSettings: onOpenSettings,
-                  onCancelPanelClose: onCancelPanelClose,
-                  onSchedulePanelClose: onSchedulePanelClose,
-                  onPanelOpened: widget.onPanelOpened,
-                  onLaunchApp: onLaunchApp,
-                  onLaunchLocalApp: onLaunchLocalApp,
-                ),
+                builder: (viewSize, shellOutputRect, otherOutputs) =>
+                    DesktopPanelOverlay(
+                      viewSize: viewSize,
+                      shellOutputRect: shellOutputRect,
+                      shellMonitorId: displayLayout?.systemBarOutput?.monitorId,
+                      otherOutputs: otherOutputs,
+                      edgePointer: _panelEdgePointer,
+                      panelTravel: widget.panelTravel,
+                      applicationSearchFocusNode: applicationSearchFocusNode,
+                      onOpenLauncher: onOpenLauncher,
+                      onDismissPanel: onDismissPanel,
+                      onOpenDashboard: onOpenDashboard,
+                      onOpenSettings: onOpenSettings,
+                      onCancelPanelClose: onCancelPanelClose,
+                      onSchedulePanelClose: onSchedulePanelClose,
+                      onPanelOpened: widget.onPanelOpened,
+                      onLaunchApp: onLaunchApp,
+                      onLaunchLocalApp: onLaunchLocalApp,
+                    ),
               ),
+              // Input method popups come after the top and overlay layers.
               for (final popup in popupSurfaces)
-                if (popup.geometry case final geometry?)
-                  RetainedAnimatedPositioned(
-                    key: ValueKey<String>(
-                      'desktop-popup-surface-${popup.objectId}',
-                    ),
-                    duration: reduceMotion
-                        ? Duration.zero
-                        : Motion.inputMethodPopup,
-                    curve: Motion.standard,
-                    rect: geometry,
-                    child: DesktopVisibilityTransition(
-                      child: IgnorePointer(
-                        child: WindowSurfaceTree(
-                          window: popup,
-                          includePopups: true,
-                          presentationScale: desktopOutputPixelGridForMonitor(
-                            displayLayout,
-                            popup.monitorId,
-                          )?.scale,
-                          pixelGridOrigin:
-                              desktopOutputPixelGridForMonitor(
-                                displayLayout,
-                                popup.monitorId,
-                              )?.logicalRect.topLeft ??
-                              Offset.zero,
-                        ),
-                      ),
-                    ),
-                  ),
+                if (!popup.isInputMethodPopup)
+                  if (popup.geometry case final geometry?)
+                    popupSurface(popup, geometry),
               if (showFrameTimingOverlay)
                 const Positioned(
                   top: 12,
@@ -1331,6 +1352,12 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
               surface: surface,
               displayLayout: displayLayout,
             ),
+        // A candidate list serves the focused editor, which may sit in a
+        // top or overlay layer surface such as a launcher.
+        for (final popup in popupSurfaces)
+          if (popup.isInputMethodPopup)
+            if (popup.geometry case final geometry?)
+              popupSurface(popup, geometry),
         const ClipboardTrayLayer(),
         Positioned.fill(
           child: ShellInputRegion(
@@ -1360,6 +1387,7 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
 /// Elsewhere it spans the whole scene as it is.
 class _ShellOutputScale extends StatelessWidget {
   const _ShellOutputScale({
+    super.key,
     required this.viewSize,
     required this.displayLayout,
     required this.outputRect,
@@ -1370,8 +1398,14 @@ class _ShellOutputScale extends StatelessWidget {
   final DisplayLayout? displayLayout;
   final Rect? outputRect;
 
-  /// The layer, given the size of the scene and the output's rectangle in it.
-  final Widget Function(Size viewSize, Rect? outputRect) builder;
+  /// The layer, given the size of the scene, the output's rectangle in it and
+  /// those of the other outputs the pointer can cross to.
+  final Widget Function(
+    Size viewSize,
+    Rect? outputRect,
+    List<Rect> otherOutputs,
+  )
+  builder;
 
   @override
   Widget build(BuildContext context) {
@@ -1386,8 +1420,13 @@ class _ShellOutputScale extends StatelessWidget {
         }
       }
     }
+    final otherOutputs = <Rect>[
+      for (final output in layout?.outputs ?? const <DisplayOutput>[])
+        if (output.logicalRect != outputRect && !output.inputOnly)
+          output.logicalRect,
+    ];
     if (scale == 1.0 || outputRect == null) {
-      return builder(viewSize, outputRect);
+      return builder(viewSize, outputRect, otherOutputs);
     }
     final size = outputRect.size / scale;
     return Positioned.fromRect(
@@ -1396,7 +1435,13 @@ class _ShellOutputScale extends StatelessWidget {
         scale: scale,
         child: Stack(
           fit: StackFit.expand,
-          children: [builder(size, Offset.zero & size)],
+          children: [
+            builder(size, Offset.zero & size, [
+              for (final other in otherOutputs)
+                (other.topLeft - outputRect.topLeft) / scale &
+                    other.size / scale,
+            ]),
+          ],
         ),
       ),
     );

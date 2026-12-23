@@ -53,6 +53,25 @@ pub struct AudioStreamState {
     pub device: u32,
     pub level_percent: u8,
     pub muted: bool,
+    /// The stream plays or records now: its app has not paused it.
+    pub active: bool,
+}
+
+/// The streams that play to the user or record from them now: not paused,
+/// not muted, and playing above silence. Recording counts only from a real
+/// input, not from a recording of an output.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioActivity {
+    pub playing: Vec<AudioStreamState>,
+    pub recording: Vec<AudioStreamState>,
+}
+
+impl AudioActivity {
+    /// Whether the system must stay awake for them: sleep would stop what
+    /// the user hears or records.
+    pub fn holds_sleep(&self) -> bool {
+        !self.playing.is_empty() || !self.recording.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +109,8 @@ pub enum SystemControlEvent {
     AudioStreams(Vec<AudioStreamState>),
     AudioDevices(Vec<AudioDeviceState>),
     AudioInputs(AudioInputState),
+    /// What plays or records changed.
+    AudioActivity(AudioActivity),
     BrightnessLevel {
         monitor_id: i64,
         level: f64,
@@ -401,6 +422,8 @@ enum AudioCommand {
     RequestInputs,
     /// The audio service reports a change to a microphone or a recording.
     InputsChanged,
+    /// Report what plays or records from now on.
+    WatchActivity,
     Change(AudioChange),
     Stop,
 }
@@ -464,6 +487,7 @@ pub enum SleepTransition {
 struct SleepMonitorShared {
     transitions: Mutex<VecDeque<SleepTransition>>,
     transitions_pending: AtomicBool,
+    sleep_block_inhibited: AtomicBool,
     delay_inhibitor: Mutex<Option<OwnedFd>>,
     shutdown_delay_inhibitor: Mutex<Option<OwnedFd>>,
     power_key_inhibitor: Mutex<Option<OwnedFd>>,
@@ -476,12 +500,24 @@ impl SleepMonitorShared {
         Ok(Self {
             transitions: Mutex::default(),
             transitions_pending: AtomicBool::new(false),
+            sleep_block_inhibited: AtomicBool::new(false),
             delay_inhibitor: Mutex::default(),
             shutdown_delay_inhibitor: Mutex::default(),
             power_key_inhibitor: Mutex::default(),
             stop: AtomicBool::new(false),
             stop_wake: denial_platform::wakeup::Wakeup::new()?,
         })
+    }
+
+    fn set_sleep_block_inhibited(&self, inhibited: bool) {
+        if self.sleep_block_inhibited.swap(inhibited, Ordering::AcqRel) != inhibited {
+            info!(inhibited, "logind sleep block inhibitor changed");
+            denial_platform::loop_wake::wake();
+        }
+    }
+
+    fn sleep_block_inhibited(&self) -> bool {
+        self.sleep_block_inhibited.load(Ordering::Acquire)
     }
 
     fn publish(&self, transition: SleepTransition) {
@@ -561,6 +597,7 @@ impl SleepMonitorShared {
 
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.sleep_block_inhibited.store(false, Ordering::Release);
         self.stop_wake.wake();
         self.release_delay_inhibitor();
         self.release_shutdown_delay_inhibitor();
@@ -737,6 +774,12 @@ impl SystemControls {
         let _ = self.audio_commands.try_send(AudioCommand::ToggleMute);
     }
 
+    /// Reports `SystemControlEvent::AudioActivity` from now on, whenever
+    /// what plays or records changes.
+    pub fn watch_audio_activity(&self) {
+        let _ = self.audio_commands.try_send(AudioCommand::WatchActivity);
+    }
+
     pub fn handle_audio_request(&self, request: AudioRequest) -> bool {
         let command = match request {
             AudioRequest::ReadLevel => AudioCommand::ReadLevel,
@@ -835,6 +878,11 @@ impl SystemControls {
 
     pub fn take_sleep_transition(&self) -> Option<SleepTransition> {
         self.sleep_monitor.take_transition()
+    }
+
+    /// Whether systemd-logind currently has a `sleep` block inhibitor active.
+    pub fn sleep_block_inhibited(&self) -> bool {
+        self.sleep_monitor.sleep_block_inhibited()
     }
 
     pub fn release_sleep_delay(&self) -> bool {
@@ -1070,5 +1118,18 @@ mod sleep_readiness_tests {
                 assert_eq!(monitor.take_transition(), None);
             }
         });
+    }
+
+    #[test]
+    fn sleep_block_inhibitor_flag_tracks_state_and_resets_on_stop() {
+        let monitor = SleepMonitorShared::new().unwrap();
+        assert!(!monitor.sleep_block_inhibited());
+        monitor.set_sleep_block_inhibited(true);
+        assert!(monitor.sleep_block_inhibited());
+        monitor.set_sleep_block_inhibited(false);
+        assert!(!monitor.sleep_block_inhibited());
+        monitor.set_sleep_block_inhibited(true);
+        monitor.request_stop();
+        assert!(!monitor.sleep_block_inhibited());
     }
 }

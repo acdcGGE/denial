@@ -45,6 +45,7 @@ void main() {
           oppositeLightStrength: 0.4,
         ),
         focusedWindowBorderEnabled: false,
+        focusedWindowBorderWidth: 3,
         focusedWindowOpacity: 0.96,
         unfocusedWindowOpacity: 0.72,
         windowTransparencyAccepted: true,
@@ -73,6 +74,7 @@ void main() {
           margin: 20,
           hoverTriggerEnabled: false,
         ),
+        openOverFullscreen: false,
       ),
       animations: ShellAnimationSettings(
         durationScale: 0.75,
@@ -111,6 +113,36 @@ void main() {
 
     expect(ShellSettings.fromJson(settings.toJson()), settings);
     expect(settings.toJson()['version'], ShellSettings.schemaVersion);
+  });
+
+  test('overlays keep the full-screen edge switch and patch it alone', () {
+    const previous = ShellSettings();
+    final next = previous.copyWith(
+      overlays: previous.overlays.copyWith(openOverFullscreen: false),
+    );
+
+    expect(previous.overlays.openOverFullscreen, isTrue);
+    expect(
+      ShellSettings.fromJson(next.toJson()).overlays.openOverFullscreen,
+      isFalse,
+    );
+    expect(next.differenceFrom(previous), <String, Object?>{
+      'overlays': <String, Object?>{'openOverFullscreen': false},
+    });
+    expect(
+      next.overlays
+          .withPlacement(
+            ShellOverlaySurface.launcher,
+            const ShellPopupPlacement(
+              anchor: ShellPopupAnchor.centerLeft,
+              width: 600,
+              height: 400,
+              margin: 8,
+            ),
+          )
+          .openOverFullscreen,
+      isFalse,
+    );
   });
 
   test('power button action persists and produces a typed patch', () {
@@ -253,6 +285,26 @@ void main() {
     expect(settings.sound.vibration, isFalse);
     expect(settings.sound.vibrationStrength, vibrationStrengthMaximum);
     expect(ShellSettings.fromJson(settings.toJson()), settings);
+  });
+
+  test('the phone screen stays on beside a monitor until set off', () {
+    expect(
+      ShellSettings.fromJson(const {}).power.phoneScreenWithMonitor,
+      isTrue,
+    );
+    for (final invalid in <Object?>[null, 0, 'false']) {
+      expect(
+        ShellSettings.fromJson(<String, dynamic>{
+          'power': <String, dynamic>{'phoneScreenWithMonitor': invalid},
+        }).power.phoneScreenWithMonitor,
+        isTrue,
+      );
+    }
+    final off = ShellSettings.fromJson(<String, dynamic>{
+      'power': <String, dynamic>{'phoneScreenWithMonitor': false},
+    });
+    expect(off.power.phoneScreenWithMonitor, isFalse);
+    expect(ShellSettings.fromJson(off.toJson()), off);
   });
 
   test('windows and the interface have roundness of their own', () {

@@ -16,8 +16,10 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
     super.key,
     required this.viewSize,
     required this.shellOutputRect,
+    required this.shellMonitorId,
+    required this.otherOutputs,
+    required this.edgePointer,
     required this.panelTravel,
-    required this.panelDurationScale,
     required this.applicationSearchFocusNode,
     required this.onOpenLauncher,
     required this.onDismissPanel,
@@ -32,8 +34,14 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
 
   final Size viewSize;
   final Rect? shellOutputRect;
+
+  /// The output that holds the panels; null before the display layout.
+  final int? shellMonitorId;
+
+  /// The other outputs the pointer can cross to, in [shellOutputRect]'s units.
+  final List<Rect> otherOutputs;
+  final DesktopPanelEdgePointer edgePointer;
   final double panelTravel;
-  final double panelDurationScale;
   final FocusNode applicationSearchFocusNode;
   final VoidCallback onOpenLauncher;
   final VoidCallback onDismissPanel;
@@ -120,13 +128,21 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    final panelState = ref.watch(
-      desktopWorkspaceProvider.select(
-        (state) => (panel: state.panel, overviewActive: state.overviewActive),
-      ),
-    );
     final overlaySettings = ref.watch(
       shellSettingsProvider.select((settings) => settings.overlays),
+    );
+    final quietEdges = !overlaySettings.openOverFullscreen;
+    final shellMonitorId = widget.shellMonitorId;
+    final panelState = ref.watch(
+      desktopWorkspaceProvider.select(
+        (state) => (
+          panel: state.panel,
+          overviewActive: state.overviewActive,
+          edgesResting:
+              state.overviewActive ||
+              (quietEdges && state.showsFullscreenOn(shellMonitorId)),
+        ),
+      ),
     );
     final launcherRect = DesktopMetrics.launcherRect(
       widget.viewSize,
@@ -138,22 +154,12 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
       outputRect: widget.shellOutputRect,
       placement: overlaySettings.dashboard,
     );
-    final launcherTriggerRect = DesktopMetrics.launcherTriggerRect(
-      widget.viewSize,
-      outputRect: widget.shellOutputRect,
-      placement: overlaySettings.launcher,
-    );
     final hasLauncher = ref.watch(desktopLauncherProvider) != null;
     final swipes = DesktopMetrics.panelSwipes(
       widget.viewSize,
       outputRect: widget.shellOutputRect,
       overlays: overlaySettings,
       hasLauncher: hasLauncher,
-    );
-    final dashboardTriggerRect = DesktopMetrics.dashboardTriggerRect(
-      widget.viewSize,
-      outputRect: widget.shellOutputRect,
-      placement: overlaySettings.dashboard,
     );
     final launcherOpen =
         hasLauncher && panelState.panel == DesktopPanel.launcher;
@@ -204,7 +210,6 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
                 overlaySettings.launcher.anchor.vertical,
               ),
               entryDistance: widget.panelTravel,
-              durationScale: widget.panelDurationScale,
               onOpened: widget.onPanelOpened,
               onClosed: _handleLauncherClosed,
               child: _cachedApplicationLauncher(active: launcherActive),
@@ -225,39 +230,25 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
                 overlaySettings.dashboard.anchor.vertical,
               ),
               entryDistance: widget.panelTravel,
-              durationScale: widget.panelDurationScale,
               onOpened: widget.onPanelOpened,
               onClosed: _handleDashboardClosed,
               child: _cachedDashboard(active: dashboardActive),
             ),
           ),
-        if (hasLauncher &&
-            !panelState.overviewActive &&
-            !launcherTriggerRect.isEmpty)
-          Positioned.fromRect(
-            rect: launcherTriggerRect,
-            child: ShellInputRegion(
-              debugLabel: 'Desktop launcher edge trigger',
-              child: DesktopPanelEdgeTrigger(
-                onEnter: widget.onOpenLauncher,
-                onExit: widget.onSchedulePanelClose,
-              ),
-            ),
-          ),
-        if (!panelState.overviewActive && !dashboardTriggerRect.isEmpty)
-          Positioned.fromRect(
-            rect: dashboardTriggerRect,
-            child: ShellInputRegion(
-              debugLabel: 'Desktop dashboard edge trigger',
-              child: DesktopPanelEdgeTrigger(
-                onEnter: widget.onOpenDashboard,
-                onExit: widget.onSchedulePanelClose,
-              ),
-            ),
-          ),
+        DesktopPanelEdgeTriggers(
+          overWindows: true,
+          pointer: widget.edgePointer,
+          viewSize: widget.viewSize,
+          shellOutputRect: widget.shellOutputRect,
+          shellMonitorId: shellMonitorId,
+          otherOutputs: widget.otherOutputs,
+          onOpenLauncher: widget.onOpenLauncher,
+          onOpenDashboard: widget.onOpenDashboard,
+          onSchedulePanelClose: widget.onSchedulePanelClose,
+        ),
         // Above the hover triggers: a finger has no hover. The compositor
         // hands a swipe over a window to the shell once it moves inward.
-        if (!panelState.overviewActive) ...[
+        if (!panelState.edgesResting) ...[
           if (swipes.launcher case final swipe?)
             Positioned.fromRect(
               rect: swipe.rect,

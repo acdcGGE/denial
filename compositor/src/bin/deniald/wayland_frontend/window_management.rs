@@ -102,8 +102,8 @@ impl ShellFrame {
 }
 
 /// The frames the shell declared with `ConfigureWindowFrame`. Until it does,
-/// they are those of Denial's own desktop: one pixel around a window, kept
-/// around a maximized one only where a layout places it.
+/// they are those of Denial's own desktop: none, as it paints its border
+/// outside a window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ShellFrames {
     pub(super) normal: ShellFrame,
@@ -113,7 +113,7 @@ pub(super) struct ShellFrames {
 impl Default for ShellFrames {
     fn default() -> Self {
         Self {
-            normal: ShellFrame::uniform(1),
+            normal: ShellFrame::NONE,
             maximized: None,
         }
     }
@@ -415,6 +415,7 @@ pub(super) fn activate_window(
             if resumed {
                 frontend.reconcile_window_layout(window);
             }
+            frontend.restore_mobile_split_siblings(window);
         }
 
         frontend.raise_window(window, true);
@@ -619,6 +620,35 @@ fn apply_window_command(state: &mut RuntimeState, command: WindowCommand) {
                 state.scene_sync.mark_dirty();
             }
         }
+        WindowCommand::JoinSplitGroup {
+            window_id,
+            target_window_id,
+            direction,
+        } => {
+            if state
+                .frontend_mut()
+                .join_mobile_split_group(window_id, target_window_id, direction)
+            {
+                state.scene_sync.mark_dirty();
+            }
+        }
+        WindowCommand::LeaveSplitGroup { window_id } => {
+            if state.frontend_mut().leave_mobile_split_group(window_id) {
+                state.scene_sync.mark_dirty();
+            }
+        }
+        WindowCommand::ResizeSplitDivider {
+            group_id,
+            path,
+            ratio,
+        } => {
+            if state
+                .frontend_mut()
+                .resize_mobile_split_divider(group_id, path, ratio)
+            {
+                state.scene_sync.mark_dirty();
+            }
+        }
         command => apply_targeted_window_command(state, command),
     }
 }
@@ -719,7 +749,10 @@ fn apply_local_window_command(state: &mut RuntimeState, window_id: u64, command:
         | WindowCommand::Place { .. }
         | WindowCommand::BeginMove { .. }
         | WindowCommand::BeginResize { .. }
-        | WindowCommand::ConfigureFrame { .. } => unreachable!(),
+        | WindowCommand::ConfigureFrame { .. }
+        | WindowCommand::JoinSplitGroup { .. }
+        | WindowCommand::LeaveSplitGroup { .. }
+        | WindowCommand::ResizeSplitDivider { .. } => unreachable!(),
     }
 }
 
@@ -766,7 +799,10 @@ fn apply_client_window_command(
         | WindowCommand::Place { .. }
         | WindowCommand::BeginMove { .. }
         | WindowCommand::BeginResize { .. }
-        | WindowCommand::ConfigureFrame { .. } => unreachable!(),
+        | WindowCommand::ConfigureFrame { .. }
+        | WindowCommand::JoinSplitGroup { .. }
+        | WindowCommand::LeaveSplitGroup { .. }
+        | WindowCommand::ResizeSplitDivider { .. } => unreachable!(),
     }
 }
 
@@ -3211,7 +3247,10 @@ mod tests {
     #[test]
     fn managed_layout_maximize_reserves_the_shell_frame() {
         let frame = rect(8, 40, 1904, 1032);
-        let frames = ShellFrames::default();
+        let frames = ShellFrames {
+            normal: ShellFrame::uniform(1),
+            maximized: None,
+        };
         let content = |shell_draws_frame, managed_layout| {
             shell_content_geometry(
                 frame,
@@ -3279,10 +3318,11 @@ mod tests {
         assert_eq!(titleless.normal, ShellFrame::uniform(1));
         assert_eq!(titleless.maximized, Some(ShellFrame::NONE));
         // A frame without a title bar keeps all it has.
-        assert_eq!(
-            ShellFrames::default().without_title_bar(),
-            ShellFrames::default()
-        );
+        let plain = ShellFrames {
+            normal: ShellFrame::uniform(1),
+            maximized: None,
+        };
+        assert_eq!(plain.without_title_bar(), plain);
     }
 
     #[test]

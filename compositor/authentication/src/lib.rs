@@ -11,6 +11,8 @@ mod fingerprint;
 pub mod fingerprint_settings;
 #[path = "authentication/gatekeeper.rs"]
 mod gatekeeper;
+#[path = "authentication/home_key.rs"]
+pub mod home_key;
 #[path = "authentication/lock_capability.rs"]
 mod lock_capability;
 #[path = "authentication/pin.rs"]
@@ -23,6 +25,7 @@ use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::io::{self, BufRead};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -30,7 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub const CHANNEL: &CStr = c"denial/authentication";
 pub const STATE_CHANNEL: &CStr = c"denial/authentication_state";
@@ -327,6 +330,13 @@ trait AuthenticationBackend: Send {
         conversation: &mut dyn FnMut(PromptStyle, &str) -> Option<SecureString>,
         cancelled: &dyn Fn() -> bool,
     ) -> BackendResult;
+    /// Whether [`Self::pass_on_pin`] has anyone to pass a PIN to.
+    fn takes_pins(&self) -> bool {
+        false
+    }
+    /// Gives a PIN that unlocked the session to the PAM modules set up for
+    /// it, such as a keyring's. Their answer changes nothing here.
+    fn pass_on_pin(&self, _username: &str, _pin: &SecureString) {}
 }
 
 struct UnavailableBackend {
@@ -432,6 +442,12 @@ struct PamBackend {
     service: CString,
 }
 
+/// The PAM service that gets the PIN once it unlocked the session. PINs are
+/// checked outside PAM, so a module that opens the user's keyring with what
+/// they typed never sees one otherwise. Denial ships no such service: an
+/// administrator adds it.
+const PIN_SERVICE: &CStr = c"denial-pin";
+
 impl PamBackend {
     fn load() -> Result<Self, String> {
         let service = configured_pam_service();
@@ -439,6 +455,40 @@ impl PamBackend {
             api: PamApi::load()?,
             service: CString::new(service).expect("validated PAM service contains no NUL"),
         })
+    }
+
+    /// Runs `service`'s authentication, then its account policy if asked.
+    /// None where PAM could not start.
+    fn run_authentication(
+        &self,
+        service: &CStr,
+        username: &CStr,
+        account_policy: bool,
+        context: &mut PamConversationContext<'_>,
+    ) -> Option<c_int> {
+        let adapter = PamConversation {
+            conv: Some(pam_conversation),
+            appdata_ptr: (context as *mut PamConversationContext<'_>).cast(),
+        };
+        let mut handle = ptr::null_mut();
+        // SAFETY: service, username, adapter and handle out-pointer remain live for pam_start.
+        let mut result =
+            unsafe { (self.api.start)(service.as_ptr(), username.as_ptr(), &adapter, &mut handle) };
+        if result != PAM_SUCCESS || handle.is_null() {
+            return None;
+        }
+        // SAFETY: handle is live until pam_end, which balances the successful
+        // pam_start exactly once.
+        unsafe {
+            (self.api.fail_delay)(handle, 0);
+            (self.api.set_item)(handle, PAM_TTY, c"denial".as_ptr().cast());
+            result = (self.api.authenticate)(handle, PAM_DISALLOW_NULL_AUTHTOK);
+            if account_policy && result == PAM_SUCCESS {
+                result = (self.api.account_management)(handle, PAM_SILENT);
+            }
+            (self.api.end)(handle, result);
+        }
+        Some(result)
     }
 }
 
@@ -670,40 +720,15 @@ impl AuthenticationBackend for PamBackend {
             conversation,
             cancelled,
         };
-        let adapter = PamConversation {
-            conv: Some(pam_conversation),
-            appdata_ptr: (&mut context as *mut PamConversationContext<'_>).cast(),
-        };
-        let mut handle = ptr::null_mut();
-        // SAFETY: service, username, adapter and handle out-pointer remain live for pam_start.
-        let mut result = unsafe {
-            (self.api.start)(
-                self.service.as_ptr(),
-                username.as_ptr(),
-                &adapter,
-                &mut handle,
-            )
-        };
-        if result != PAM_SUCCESS || handle.is_null() {
-            return if cancelled() {
+        let result = self.run_authentication(&self.service, &username, true, &mut context);
+        let was_cancelled = cancelled();
+        let Some(result) = result else {
+            return if was_cancelled {
                 BackendResult::Cancelled
             } else {
                 BackendResult::Error
             };
-        }
-
-        // SAFETY: handle is live until the balanced pam_end below.
-        unsafe {
-            (self.api.fail_delay)(handle, 0);
-            (self.api.set_item)(handle, PAM_TTY, c"denial".as_ptr().cast());
-            result = (self.api.authenticate)(handle, PAM_DISALLOW_NULL_AUTHTOK);
-            if result == PAM_SUCCESS {
-                result = (self.api.account_management)(handle, PAM_SILENT);
-            }
-        }
-        let was_cancelled = cancelled();
-        // SAFETY: balances the successful pam_start exactly once.
-        unsafe { (self.api.end)(handle, result) };
+        };
 
         if was_cancelled {
             BackendResult::Cancelled
@@ -720,6 +745,34 @@ impl AuthenticationBackend for PamBackend {
             BackendResult::Failure
         } else {
             BackendResult::Error
+        }
+    }
+
+    fn takes_pins(&self) -> bool {
+        // PAM answers an unknown service with its `other` one.
+        ["/etc/pam.d", "/usr/lib/pam.d"].iter().any(|directory| {
+            Path::new(directory)
+                .join(PIN_SERVICE.to_str().expect("an ASCII name"))
+                .exists()
+        })
+    }
+
+    fn pass_on_pin(&self, username: &str, pin: &SecureString) {
+        let Ok(username) = CString::new(username) else {
+            return;
+        };
+        let mut conversation = |style: PromptStyle, _message: &str| match style {
+            PromptStyle::EchoOff => Some(SecureString::new(pin.as_bytes())),
+            PromptStyle::Info | PromptStyle::Error => Some(SecureString::new(&[])),
+            _ => None,
+        };
+        let mut context = PamConversationContext {
+            conversation: &mut conversation,
+            cancelled: &|| false,
+        };
+        let result = self.run_authentication(PIN_SERVICE, &username, false, &mut context);
+        if result != Some(PAM_SUCCESS) {
+            warn!(?result, "the denial-pin PAM service did not take the PIN");
         }
     }
 }
@@ -1585,20 +1638,42 @@ fn run_authentication_worker(
         };
 
         let conversation_shared = Arc::clone(shared);
-        let mut conversation = move |style: PromptStyle, message: &str| {
-            converse(&conversation_shared, work, style, message)
+        let keeps_pin = !work.password_only && backend.takes_pins();
+        let mut typed_pin = None;
+        let mut conversation = |style: PromptStyle, message: &str| {
+            let response = converse(&conversation_shared, work, style, message);
+            if keeps_pin && style == PromptStyle::Pin {
+                typed_pin = response
+                    .as_ref()
+                    .map(|pin| SecureString::new(pin.as_bytes()));
+            }
+            response
         };
         let cancellation_shared = Arc::clone(shared);
         let cancelled = move || authentication_cancelled(&cancellation_shared, work.generation);
-        let result = match pin.as_ref().filter(|_| !work.password_only) {
-            Some(pin) => pin::authenticate(pin, pin_store, backend, &mut conversation, &cancelled),
-            None if !work.password_only && credential_free(shared, pin_store) => {
-                BackendResult::Success
+        let mut wait = None;
+        let result = if home_key::locked() {
+            // The home and its PIN record unlock with the PIN alone.
+            if work.password_only {
+                BackendResult::Error
+            } else {
+                let (result, throttled) = unlock_home(backend, &mut conversation, &cancelled);
+                wait = throttled;
+                result
             }
-            None => backend.authenticate(username, &mut conversation, &cancelled),
+        } else {
+            match pin.as_ref().filter(|_| !work.password_only) {
+                Some(pin) => {
+                    pin::authenticate(pin, pin_store, backend, &mut conversation, &cancelled)
+                }
+                None if !work.password_only && credential_free(shared, pin_store) => {
+                    BackendResult::Success
+                }
+                None => backend.authenticate(username, &mut conversation, &cancelled),
+            }
         };
 
-        {
+        let success = {
             let mut state = lock_unpoisoned(&shared.state);
             let current = !state.stopping
                 && work.attempt_id == state.active_attempt_id
@@ -1614,6 +1689,8 @@ fn run_authentication_worker(
             let first_typed = success && !state.typed_since_start;
             if success {
                 state.typed_since_start = true;
+                // The record in the home is readable from now on.
+                state.credential_refresh = true;
             }
             let message = if success {
                 shared.locked.store(false, Ordering::Release);
@@ -1626,7 +1703,8 @@ fn run_authentication_worker(
                 "Authentication cancelled".into()
             } else {
                 state.failure_count = state.failure_count.saturating_add(1);
-                state.cooldown_until = Some(Instant::now() + cooldown_for(state.failure_count));
+                let cooldown = cooldown_for(state.failure_count).max(wait.unwrap_or_default());
+                state.cooldown_until = Some(Instant::now() + cooldown);
                 if result == BackendResult::Failure {
                     "Authentication failed. Try again.".into()
                 } else {
@@ -1649,15 +1727,60 @@ fn run_authentication_worker(
             if first_typed {
                 shared.push_event(credential_event(shared, &state));
             }
+            success
+        };
+        // Last: the session is open already, however long a keyring takes.
+        if let Some(pin) = typed_pin.filter(|_| success) {
+            backend.pass_on_pin(username, &pin);
         }
     }
 }
 
 /// No password, fingerprint or PIN record: the lock screen opens with a
-/// swipe. An unreadable PIN record is not an absent one.
+/// swipe. An unreadable PIN record is not an absent one, and a locked home
+/// hides the record it holds.
 fn credential_free(shared: &SharedAuthentication, store: Option<&pin::PinStore>) -> bool {
-    lock_unpoisoned(&shared.state).account_credential == lock_capability::Capability::Unavailable
+    !home_key::locked()
+        && lock_unpoisoned(&shared.state).account_credential
+            == lock_capability::Capability::Unavailable
         && store.is_none_or(|store| matches!(store.load(), Ok(None)))
+}
+
+/// The first unlock after boot: the PIN unlocks the encrypted home, then
+/// PAM's account policy runs as it does for every PIN. Also the wait the
+/// encryption service imposes after wrong PINs.
+fn unlock_home(
+    backend: &dyn AuthenticationBackend,
+    conversation: &mut dyn FnMut(PromptStyle, &str) -> Option<SecureString>,
+    cancelled: &dyn Fn() -> bool,
+) -> (BackendResult, Option<Duration>) {
+    let Some(mut response) = conversation(PromptStyle::Pin, "PIN") else {
+        return (BackendResult::Cancelled, None);
+    };
+    let unlocked = home_key::unlock(response.as_bytes());
+    response.clear();
+    let result = match unlocked {
+        Ok(()) if cancelled() => BackendResult::Cancelled,
+        Ok(()) => match backend.validate_account() {
+            Ok(()) => BackendResult::Success,
+            Err(error) => {
+                warn!(%error, "the PIN unlocked the home but PAM account policy refused the unlock");
+                BackendResult::Error
+            }
+        },
+        Err(home_key::Failure::Rejected) => BackendResult::Failure,
+        Err(home_key::Failure::Throttled(ms)) => {
+            return (
+                BackendResult::Failure,
+                Some(Duration::from_millis(u64::from(ms))),
+            );
+        }
+        Err(error) => {
+            warn!(%error, "could not unlock the encrypted home");
+            BackendResult::Error
+        }
+    };
+    (result, None)
 }
 
 /// The length of the session user's lock PIN, 0 without one, for a sheet
@@ -1673,14 +1796,20 @@ fn load_pin(
     shared: &SharedAuthentication,
     store: Option<&pin::PinStore>,
 ) -> Option<pin::PinRecord> {
-    let record = store.and_then(|store| match store.load() {
-        Ok(record) => record,
-        Err(error) => {
-            warn!(%error, "ignored the lock PIN record; the password still unlocks");
-            None
-        }
-    });
-    let pin_length = record.as_ref().map_or(0, pin::PinRecord::length);
+    // The encryption service knows the length while the home is locked.
+    let locked_length =
+        home_key::locked().then(|| home_key::status().map_or(0, |status| status.pin_length));
+    let record = store
+        .filter(|_| locked_length.is_none())
+        .and_then(|store| match store.load() {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(%error, "ignored the lock PIN record; the password still unlocks");
+                None
+            }
+        });
+    let pin_length =
+        locked_length.unwrap_or_else(|| record.as_ref().map_or(0, pin::PinRecord::length));
     let mut state = lock_unpoisoned(&shared.state);
     // Synchronize replays the current value, so only changes are pushed.
     if state.pin_length != pin_length {

@@ -119,10 +119,18 @@ pub(super) struct RuntimeState {
     pub(super) clipboard: clipboard::ClipboardManager,
     pub(super) clipboard_capture_tokens: Vec<RegistrationToken>,
     pub(super) clipboard_deferred_capture: Option<wayland_frontend::DeferredClipboardCapture>,
+    pub(super) primary_copy_tokens: Vec<RegistrationToken>,
+    pub(super) pending_flutter_paste: Option<String>,
     pub(super) scene_sync: SceneSyncState,
     pub(super) system_controls: Option<SystemControls>,
+    /// An app asked through the inhibit portal to keep the system awake.
+    pub(super) portal_suspend_hold: bool,
+    /// What plays to the user or records from them. It keeps the system
+    /// awake; the screen still goes dark and locks on time.
+    pub(super) audio_activity: crate::system_controls::AudioActivity,
     pub(super) gamma_control: Arc<Mutex<gamma_control::GammaController>>,
     pub(super) gamma_reapply_requested: bool,
+    pub(super) night_light: night_light::NightLight,
     pub(super) vblank_events: u64,
     pub(super) flutter_events: Vec<flutter_runtime::RuntimeEvent>,
     pub(super) sampled_buffer_releases:
@@ -139,6 +147,9 @@ pub(super) struct RuntimeState {
     pub(super) input_devices: InputDevices,
     pub(super) input_device_capabilities_changed: bool,
     pub(super) settings_external_change_pending: bool,
+    /// The PIN unlocked the encrypted home that was locked when Denial
+    /// started: its files are read at the next Flutter event batch.
+    pub(super) home_unlock_pending: bool,
     pub(super) window_events: WindowEventState,
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,
@@ -161,6 +172,7 @@ pub(super) struct RuntimeState {
     pub(super) call_notifications: HashMap<u32, CallNotification>,
     pub(super) control: ControlRequests,
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
+    pub(super) wake_orientation: orientation_sensor::WakeOrientation,
     pub(super) automatic_brightness: automatic_brightness::AutomaticBrightness,
     pub(super) call_proximity: call_proximity::CallProximity,
     /// Power plus Volume Down asked for a full-screen screenshot.
@@ -193,6 +205,12 @@ impl RuntimeState {
                 control.output_confirmations.push_back(request);
             }
             ControlEvent::Settings(request) => control.settings.push_back(request),
+            // Without a frontend the request drops, and its worker says so.
+            ControlEvent::RecordShortcut(request) => {
+                if let Some(frontend) = self.wayland.as_mut() {
+                    frontend.start_shortcut_recording(request);
+                }
+            }
             ControlEvent::SystemControl(request) => control.system.push_back(request),
             ControlEvent::SoftwareDimming(request) => control.software_dimming.push_back(request),
             ControlEvent::UiDevelopment(request) => control.ui_development.push_back(request),
@@ -241,6 +259,15 @@ impl RuntimeState {
                 {
                     warn!(%error, "could not save the display color settings");
                 }
+            }
+            ControlEvent::Windows(reply) => {
+                let mut report = self
+                    .wayland
+                    .as_ref()
+                    .map(wayland_frontend::WaylandFrontend::windows_report)
+                    .unwrap_or_default();
+                report.sleep_holds = self.sleep_hold_report();
+                let _ = reply.try_send(report);
             }
             ControlEvent::Shell(request) => {
                 let result = if self.secure_session_locked() {
@@ -470,7 +497,7 @@ impl RuntimeState {
 
     const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
 
-    fn output_wake_needed(&self) -> bool {
+    pub(super) fn output_wake_needed(&self) -> bool {
         let phone = self.idle_policy.phone_output();
         if self
             .output_power_requests
@@ -505,6 +532,75 @@ impl RuntimeState {
         }
     }
 
+    /// What plays or records now, as the audio service reported it.
+    pub(super) fn set_audio_activity(&mut self, activity: crate::system_controls::AudioActivity) {
+        let held = self.audio_activity.holds_sleep();
+        self.audio_activity = activity;
+        if held != self.audio_activity.holds_sleep() {
+            info!(
+                playing = self.audio_activity.playing.len(),
+                recording = self.audio_activity.recording.len(),
+                "sound changed what keeps the system awake"
+            );
+        }
+        self.update_sleep_hold();
+    }
+
+    fn logind_sleep_block_inhibited(&self) -> bool {
+        self.system_controls
+            .as_ref()
+            .is_some_and(system_controls::SystemControls::sleep_block_inhibited)
+    }
+
+    /// Sleep waits while an app asked for it, while a logind sleep block
+    /// inhibitor is active, or while sound plays or records: it would stop
+    /// what the user hears or interrupt an inhibited task.
+    pub(super) fn update_sleep_hold(&mut self) {
+        self.idle_policy.set_suspend_inhibited(
+            self.portal_suspend_hold
+                || self.audio_activity.holds_sleep()
+                || self.logind_sleep_block_inhibited(),
+        );
+    }
+
+    /// What keeps the system awake without keeping the screen on.
+    fn sleep_hold_report(&self) -> Vec<wayland_frontend::SleepHoldReport> {
+        let streams = |why, streams: &[crate::system_controls::AudioStreamState]| {
+            streams
+                .iter()
+                .map(move |stream| {
+                    let pid = stream.processes.first().copied();
+                    // A stream from a program with no window and no app id
+                    // (pacat, a music daemon) goes by its process name.
+                    let app = Some(stream.app_id.clone())
+                        .filter(|app| !app.is_empty())
+                        .or_else(|| {
+                            let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid?));
+                            comm.ok().map(|name| name.trim_end().to_owned())
+                        });
+                    wayland_frontend::SleepHoldReport { why, app, pid }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut report = streams("sound", &self.audio_activity.playing);
+        report.extend(streams("recording", &self.audio_activity.recording));
+        if self.portal_suspend_hold {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "dbus",
+                app: None,
+                pid: None,
+            });
+        }
+        if self.logind_sleep_block_inhibited() {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "logind",
+                app: None,
+                pid: None,
+            });
+        }
+        report
+    }
+
     /// What every app holding an inhibitor through the portal asks for
     /// together, `INHIBIT_*` bits.
     pub(super) fn set_portal_inhibits(&mut self, inhibits: u32) {
@@ -512,7 +608,8 @@ impl RuntimeState {
 
         let idle = inhibits & INHIBIT_IDLE != 0;
         let suspend = inhibits & INHIBIT_SUSPEND != 0;
-        self.idle_policy.set_suspend_inhibited(suspend);
+        self.portal_suspend_hold = suspend;
+        self.update_sleep_hold();
         if let Some(frontend) = self.wayland.as_mut() {
             frontend.set_portal_idle_inhibit(idle);
         }

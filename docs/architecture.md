@@ -196,13 +196,28 @@ four fingers toward a window's center does not count as closing it.
   physical keys remain on the Smithay seat.
 - one external input-method client may bind `zwp_input_method_v2` for the seat;
   later contenders receive `unavailable`, and its `zwp_virtual_keyboard_v1`
-  companion is accepted only from that same Wayland client. Its keyboard grab
+  companion is accepted from that same Wayland client; other programs get
+  one only through the automation protocols below. Its keyboard grab
   and loop-safe key pass-through stay on the Smithay seat, but the grab routes
   keys before Smithay's single keyboard-grab slot so that XDG popup grabs can
   coexist with an active input method. Flutter participates
   as a real keyboard focus target alongside Wayland and Xwayland, while editing
   transactions use the active text endpoint. Candidate surfaces join the same
   Flutter scene and native input layout.
+- the automation protocols, off by default, are turned on by the user in
+  Settings > Remote control (`automation.protocols`), and serve only
+  unsandboxed clients on the session socket. `zwlr_virtual_pointer_manager_v1`
+  (wlrctl) is offered only while they are on; its events take the routes of
+  the portal's EIS input. A `zwp_virtual_keyboard_v1` of a program other than
+  the input method (wtype) is accepted only while they are on. Its keys come
+  in a keymap of the program's own; the seat keeps its keymap, and each key is
+  read in the program's and typed through the active layout like the shell
+  keyboard's: the physical route, with Shift or AltGr held when needed, and
+  text the layout lacks committed to the focused editor. Its `modifiers` hold
+  the left Shift, Control, Alt and Super keys. Presses stop the moment the
+  switch goes off and while the session is locked; releases of what a
+  program holds always pass, and a device that goes away releases it. Apps
+  that should ask the user use the RemoteDesktop portal.
 
 Rust also owns one live XKB configuration for that seat. The same map and
 repeat metadata reach native Wayland clients and Xwayland; Flutter physical
@@ -229,6 +244,44 @@ external edit is assigned the next authoritative revision, applied to native
 runtime state, and published like a Settings application change. Invalid edits
 remain on disk while the last known-good configuration stays active; deleting
 the file restores and recreates the defaults.
+
+The user's document holds only what the user changed. The effective settings
+are the user's document layered over three layers of defaults, lowest first:
+
+1. The shell's own. The shell declares them in a `shellDefaults` member of
+   every document it writes, once at its start too; deniald keeps them out of
+   the document and in `$XDG_STATE_HOME/denial/shell-settings-defaults.json`
+   for the start of the next session.
+2. Denial's own for the profile, phone or desk: the values deniald seeds, the
+   phone's look, screen timeout and apps scale among them.
+3. The system's: a distribution, an image or a configuration manager ships
+   them in the first `denial/settings.json` found in `$XDG_CONFIG_DIRS`
+   (normally `/etc/xdg/denial/settings.json`), with the same schema.
+
+Objects merge key by key, and any other value, arrays and `null` included,
+replaces the one below. Validation runs on the merged document, so
+`{"keyboard": {"repeatRateHz": 30}}` keeps the default layouts. The user's
+file holds what differs from the defaults, plus `version` and `revision`: a
+value set back to its default is dropped and follows the defaults again,
+removing a key from the user's file returns it to the default, and a default
+that changes, with a new Denial or shell or in the system's file, reaches
+everyone who never changed it. A write by a shell that declares changed
+defaults is compared with the defaults it was built over, so the old default
+values it carries are not taken for the user's. `{}` is a valid user
+document. Numbers compare by value (`1` is `1.0`). Defaults cannot set
+`revision`, `rotationLockSupported` or the locked orientation, which the
+session owns, and the shell cannot default the input devices. A key the
+defaults set can be changed in the user's file but not removed. A write that
+changes nothing commits nothing: the revision stays and no file is written.
+The system's defaults reload live like the user's file, in the directories that
+exist when Denial starts; an invalid system file at startup is ignored with a
+warning, and an invalid change during the session keeps the last valid
+defaults.
+
+deniald publishes the effective document, every default included, in
+`$XDG_RUNTIME_DIR/denial/settings.json`, replaced atomically with each change.
+Programs that read Denial's settings read that file, and the user's own only
+without a running session.
 
 Settings runs as a separate Wayland process (`denial-settings`): a GPUI
 application whose source is in denial-apps and which the `denial` package
@@ -350,8 +403,13 @@ where `true` means "never". The request handle exports
 
 RemoteDesktop offers input only: a keyboard and a pointer over EIS (libei),
 which is what remote-desktop servers, input sharing such as Input Leap, and
-automation tools use. Start asks the user through the same dialog every time;
-nothing is remembered. ConnectToEIS asks deniald over the portal socket
+automation tools use. Start asks the user through the same dialog. An app
+with an ID can be answered for good: the portal permission store keeps its
+answer in table `denial`, entry `remote-desktop`, by app ID, as for keyboard
+shortcuts inhibition below, and a remembered answer covers whatever devices
+the app asks for. An app without an ID is asked every time. Settings > Remote
+control lists the asked apps and changes their stored answers. ConnectToEIS
+asks deniald over the portal socket
 (`ConnectEis`), which makes a socket pair, serves EIS on one end in its frame
 loop and returns the other as `SCM_RIGHTS`; the portal passes it to the app.
 The connection offers only the devices the user allowed: a keyboard with the

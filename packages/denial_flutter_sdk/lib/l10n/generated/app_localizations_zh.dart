@@ -1289,6 +1289,9 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get rotateScreen => '旋转屏幕';
+
+  @override
   String get quickSettingsAutoRotate => '自动旋转';
 
   @override
@@ -1317,6 +1320,18 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get quickSettingsMoreSettings => '更多设置';
+
+  @override
+  String get quickSettingsDisplay => '显示';
+
+  @override
+  String get quickSettingsColor => '色彩';
+
+  @override
+  String get quickSettingsExtraDim => '超暗';
+
+  @override
+  String get quickSettingsAutomaticBrightness => '自动亮度';
 
   @override
   String get quickSettingsSavedDevices => '已保存的蓝牙设备';
@@ -1353,14 +1368,17 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsSettingsUnavailable => '设置不可用。';
 
   @override
+  String get quickSettingsNightLight => '护眼模式';
+
+  @override
+  String get quickSettingsNightLightSun => '日落到日出';
+
+  @override
   String get quickSettingsSilent => '静音';
 
   @override
   String get settingsAboutArchitecture =>
       'Flutter 不是覆盖在另一个合成器之上的界面，而是合成器基础的一部分。';
-
-  @override
-  String get settingsAboutBelief => '起源不必决定用途。';
 
   @override
   String get settingsAboutCollaboration =>
@@ -3807,6 +3825,20 @@ class AppLocalizationsZh extends AppLocalizations {
   String get wifiSignInRequired => '需要登录';
 
   @override
+  String get wifiSignIn => '登录';
+
+  @override
+  String get wifiSignInNotificationTitle => '登录网络';
+
+  @override
+  String wifiSignInNotificationBody(String network) {
+    return '$network 需要先登录才能访问互联网。';
+  }
+
+  @override
+  String get wifiSignInNotificationBodyUnnamed => '此网络需要先登录才能访问互联网。';
+
+  @override
   String get wifiTurnOff => '关闭 Wi-Fi';
 
   @override
@@ -5186,6 +5218,63 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get setupEncryptionTitle => '你的数据未加密';
+
+  @override
+  String get setupEncryptionTrustZone =>
+      '这台设备的 TrustZone（芯片中保管加密密钥的部分）似乎无法工作。要不加密继续吗？这样，拿到设备的任何人都可能读取你的数据。之后可以在设置中查看如何加密。';
+
+  @override
+  String get setupEncryptionFailed =>
+      '加密你的数据失败。要不加密继续吗？这样，拿到设备的任何人都可能读取你的数据。之后可以在设置中查看如何加密。';
+
+  @override
+  String get setupEncryptionNoTrustZoneTitle => '无法安全加密';
+
+  @override
+  String get setupEncryptionNoTrustZone =>
+      '这台设备没有安全加密数据所需的硬件，或缺少相应的驱动。数据只能用你的 PIN 加密，拿到设备并有足够时间的人可能破解它。要继续吗？';
+
+  @override
+  String get setupEncryptionContinue => '继续';
+
+  @override
+  String get setupEncryptionSkip => '不加密';
+
+  @override
+  String get setupEncryptionRetry => '重试';
+
+  @override
+  String get setupRecoveryTitle => '恢复密钥';
+
+  @override
+  String get setupRecoveryBody =>
+      '如果 PIN 某天无法再打开你的数据，例如 Android 或固件更新清除了设备的 TrustZone，恢复密钥仍能打开它。任何拿到这个密钥的人也能打开你的数据：跳过则不会生成。';
+
+  @override
+  String get setupRecoveryWriteDown =>
+      '请写下这 48 位数字，并把它们存放在设备以外的地方。它们只在此刻显示，设备上不保留副本。';
+
+  @override
+  String get setupRecoverySkip => '不要恢复密钥';
+
+  @override
+  String get setupRecoveryCreate => '生成';
+
+  @override
+  String get setupRecoveryDone => '我已写下';
+
+  @override
+  String setupEncryptionReason(String reason) {
+    return '出错原因：$reason';
+  }
+
+  @override
+  String setupRecoveryFailed(String reason) {
+    return '未能生成恢复密钥：$reason';
+  }
+
+  @override
   String get userVerificationTitle => '确认是你本人';
 
   @override
@@ -5250,6 +5339,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeEditorDrawerDetail => '在主屏幕上滑查看所有应用';
 
   @override
+  String get homeEditorNewApps => '新应用添加到主屏幕';
+
+  @override
+  String get homeEditorNewAppsDetail => '关闭后，新应用只出现在应用抽屉中';
+
+  @override
   String get homeEditorSharedRow => '固定底栏';
 
   @override
@@ -5260,6 +5355,15 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get homeDrawerSemantics => '所有应用';
+
+  @override
+  String get homeAppMenuAppInfo => '应用信息';
+
+  @override
+  String get homeAppMenuRemoveFromHome => '从主屏幕移除';
+
+  @override
+  String get homeAppMenuRemoveFromFolder => '移出文件夹';
 
   @override
   String get powerActionRestartDenial => '重启 Denial';
@@ -5308,4 +5412,49 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get weatherConditionStorm => '雷暴';
+
+  @override
+  String get homeEditorWidgets => '小组件';
+
+  @override
+  String get homeEditorWidgetsDetail => '向主屏幕添加小组件';
+
+  @override
+  String get homeWidgetPickerTitle => '小组件';
+
+  @override
+  String get homeWidgetPickerEmpty => '暂无可用小组件';
+
+  @override
+  String get homeWidgetPickerRefresh => '刷新小组件';
+
+  @override
+  String get homeWidgetRemove => '移除';
+
+  @override
+  String get homeWidgetConfigure => '配置';
+
+  @override
+  String get homeWidgetTapToStart => '点按以启动';
+
+  @override
+  String get homeWidgetUnavailable => '小组件不可用';
+
+  @override
+  String get homeWidgetNeedsSetup => '点按以设置';
+
+  @override
+  String get selectionActionCopy => '复制';
+
+  @override
+  String get selectionActionCut => '剪切';
+
+  @override
+  String get selectionActionPaste => '粘贴';
+
+  @override
+  String get selectionActionSelectAll => '全选';
+
+  @override
+  String get selectionActionDismiss => '关闭选择操作';
 }

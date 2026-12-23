@@ -52,6 +52,16 @@ fallback for keys Denial does not implement, and for
 when no other program does, so apps that call it directly keep the screen on
 too. No portal process is placed on the compositor render or input path.
 
+Besides what apps ask for, two things hold idling off by themselves. Sound
+that plays to the user, or a recording from a microphone, keeps the system
+awake: a stream that is not paused, not muted and above silence holds idle
+sleep, as an app holding suspend through the Inhibit portal does, while the
+screen still goes dark and locks on time. And the focused full-screen window,
+while it is shown and makes 10 frames a second or more for three seconds in a
+row, keeps the screen on and unlocked like an app's inhibitor: a video or a
+game that asked for nothing. It holds until two seconds after its last frame,
+so a still full-screen window, a paused video or a terminal, idles as usual.
+
 On a system without a systemd user manager, such as a runit system using
 elogind, the launcher remains the session process parent and therefore owns
 the compositor lifecycle directly. D-Bus-activated desktop services still
@@ -230,6 +240,16 @@ or SDDM has already authenticated the user before it launches the selected
 session. Adding another startup lock to that entry would normally ask for the
 same password twice without establishing a stronger login boundary.
 
+## Boot animation
+
+A boot animation that is still on screen when the session starts, such as the
+one Phonewave phones show from their early userspace, keeps the FIFO
+`/run/boot-animation`, locked while it shows. Before the first start of
+`deniald`, the launcher writes to it to ask for the animation's end and waits
+for the lock, two seconds at most, so the animation leaves the screen before
+Denial takes it. Without that FIFO, or when nothing holds its lock, the launcher
+goes on at once.
+
 ## Autologin and direct startup
 
 If a session manager starts Denial without authenticating the user first, it
@@ -254,6 +274,23 @@ user = "alice"
 
 The regular, authenticated greeter path should continue to launch
 `denial-session` without `--start-locked`.
+
+A session started this way gave no password to a display manager, so a keyring
+that opens with the login password stays closed. Unlocking with the password
+runs the authentication step of the `login` PAM service: a keyring module in
+that stack, such as `pam_gnome_keyring.so`, opens the keyring then. Denial
+checks a PIN itself, outside PAM. To open a keyring with the PIN, set the
+keyring's password to the PIN and add the service `denial-pin`:
+
+```text
+# /etc/pam.d/denial-pin
+auth optional pam_gnome_keyring.so
+```
+
+Where this service exists, Denial runs its authentication step with every PIN
+that unlocked the session, after the lock screen opened. Its result does not
+affect the unlock. A keyring opened this way is only as strong as the PIN.
+Fingerprints open no keyring.
 
 Denial handles logind and elogind session `Lock` requests, including
 `loginctl lock-session` and `loginctl lock-sessions`, through the same native

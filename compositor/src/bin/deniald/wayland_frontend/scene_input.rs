@@ -105,6 +105,7 @@ impl WaylandFrontend {
         self.invalidate_idle_inhibition();
         self.client_input_route_cache = None;
         self.flutter_touch_slots.clear();
+        self.flutter_observed_touch_slots.clear();
         self.flutter_touch_press = None;
         // Cursor publication belongs to the Flutter engine generation too.
         // Replay native client state to the replacement renderer, while a
@@ -244,6 +245,9 @@ impl WaylandFrontend {
             || !self.pending_cursor_frame_callback_roots.is_empty()
             || !self.pending_drag_frame_callback_roots.is_empty()
             || !self.pending_input_method_frame_callbacks.is_empty()
+            || self
+                .widgets
+                .has_live_frame_callbacks(&self.pending_widget_frame_callback_roots)
             || self.frame_timeline.has_active_subscription()
             || self.has_pending_screencopies()
     }
@@ -368,14 +372,18 @@ impl WaylandFrontend {
                             continue;
                         }
                         // A window the composer hides whole draws frames nobody sees:
-                        // it gets one a second, as long as it stays hidden.
-                        if surfaces_hidden_in(&views, &self.surfaces, |each| {
-                            window.with_surfaces(|surface, _| each(surface))
-                        }) && self.surfaces.hidden_frame_waits(
-                            root.id(),
-                            tick.render_deadline,
-                            HIDDEN_FRAME_INTERVAL,
-                        ) {
+                        // it gets one a second, as long as it stays hidden, unless
+                        // briefly woken to paint a new Recents layout size.
+                        if !self.resize_wake_active(&root.id())
+                            && surfaces_hidden_in(&views, &self.surfaces, |each| {
+                                window.with_surfaces(|surface, _| each(surface))
+                            })
+                            && self.surfaces.hidden_frame_waits(
+                                root.id(),
+                                tick.render_deadline,
+                                HIDDEN_FRAME_INTERVAL,
+                            )
+                        {
                             continue;
                         }
                         self.pending_frame_callback_windows.remove(&root.id());
@@ -497,6 +505,40 @@ impl WaylandFrontend {
                 }
             }
         }
+        if !self.pending_widget_frame_callback_roots.is_empty() {
+            let ready_roots: Vec<ObjectId> = self
+                .pending_widget_frame_callback_roots
+                .iter()
+                .filter(|root_id| {
+                    if !self.widgets.surface_is_live(root_id) {
+                        return false;
+                    }
+                    let Some(surface) = self
+                        .surfaces
+                        .stable_id(root_id)
+                        .and_then(|id| self.surfaces_by_id.get(&id))
+                    else {
+                        return false;
+                    };
+                    self.widget_surface_output_id(surface)
+                        .is_none_or(|output_id| output_id == tick.output)
+                })
+                .cloned()
+                .collect();
+            for root_id in ready_roots {
+                self.pending_widget_frame_callback_roots.remove(&root_id);
+                if let Some(surface) = self
+                    .surfaces
+                    .stable_id(&root_id)
+                    .and_then(|id| self.surfaces_by_id.get(&id))
+                {
+                    sent = sent.saturating_add(presentation::send_surface_frame_callbacks(
+                        surface,
+                        callback_millis,
+                    ));
+                }
+            }
+        }
         if sent == 0 {
             return Ok(());
         }
@@ -596,6 +638,18 @@ fn surfaces_seen_in(
             }
         });
     })
+}
+
+impl WaylandFrontend {
+    /// Whether the composer hides every surface of `window`: it then gets
+    /// one frame callback a second.
+    pub(super) fn window_hidden_whole(&self, window: &Window) -> bool {
+        crate::client_visibility::with_views(|views| {
+            surfaces_hidden_in(&views, &self.surfaces, |each| {
+                window.with_surfaces(|surface, _| each(surface));
+            })
+        })
+    }
 }
 
 fn surfaces_hidden_in(

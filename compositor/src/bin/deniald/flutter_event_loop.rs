@@ -131,6 +131,10 @@ fn interactive_service_work_pending(events: &RuntimeState, now: Instant) -> bool
             .wayland
             .as_ref()
             .is_some_and(wayland_frontend::WaylandFrontend::has_shell_drop_events)
+        || events
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_frontend::WaylandFrontend::has_widget_events)
 }
 
 fn output_transaction_waiting(
@@ -215,6 +219,9 @@ fn process_flutter_event_batch(
         events.scene_sync.mark_dirty();
     }
     synchronize_authentication_boundary(events);
+    if events.home_unlock_pending {
+        read_unlocked_home(runtime, events);
+    }
     wayland_frontend::synchronize_over_lock_window(events);
     synchronize_flutter_window_commands(runtime, events)?;
     Ok(())
@@ -252,6 +259,7 @@ fn synchronize_periodic_shell_services(
     synchronize_system_control_events(runtime, events)?;
     synchronize_notification_events(runtime, events)?;
     synchronize_xembed_tray(runtime, events)?;
+    synchronize_activation_tokens(runtime, events)?;
     synchronize_shell_keyboard(runtime, events)?;
     synchronize_settings(runtime, events)?;
     let settings_revision = events.frontend().settings.revision();
@@ -298,7 +306,7 @@ struct Session<'a, 'event_loop> {
     swapchain: &'a mut RenderSwapchains,
     scanouts: &'a mut Vec<Scanout>,
     restore_state: &'a mut RestoreState,
-    drm_scanner: &'a mut DrmScanner<SimpleCrtcMapper>,
+    drm_scanner: &'a mut ConnectorScanner,
     allocator: &'a mut GbmAllocator<DrmDeviceFd>,
     scanout_allocator: &'a mut ScanoutAllocator,
     topology: &'a mut TopologyManager,
@@ -326,6 +334,9 @@ struct Session<'a, 'event_loop> {
     pending_output_confirmation_success: VecDeque<PendingOutputConfirmation>,
     active_output_confirmation: Option<ActiveOutputConfirmation>,
     pending_sensor_rotation: OutputTransform,
+    /// The turn the user took while rotation is locked, until the lock holds it.
+    taken_rotation: Option<OutputTransform>,
+    turn_frame: orientation_sensor::TurnFrame,
     sensors: services::Sensors,
     outputs_disconnected: bool,
     deadline: Option<Instant>,
@@ -386,6 +397,12 @@ impl Session<'_, '_> {
             ..
         } = self;
         let deadline = *deadline;
+        // Flutter keeps drawing while the frames drain, so a gesture it
+        // animates must see its end: without the finger's release a held
+        // slider animates forever and the drain never finishes.
+        if events.flutter_input.has_pending() {
+            flutter.process_input_batch(&mut events.flutter_input)?;
+        }
         submit_ready_frames(
             flutter,
             scheduler,
@@ -491,9 +508,14 @@ impl Session<'_, '_> {
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        timeout = events.wake_orientation.limit_dispatch_timeout(now, timeout);
+        timeout = self.turn_frame.limit_dispatch_timeout(now, timeout);
         timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
+        }
+        if let Some(wake_deadline) = events.frontend().resize_wake_deadline() {
+            timeout = timeout.min(wake_deadline.saturating_duration_since(now));
         }
         if let Some(expiry) = events
             .control
@@ -541,6 +563,7 @@ impl Session<'_, '_> {
                 continue;
             }
             self.synchronize_software_dimming()?;
+            self.synchronize_backdrop_samples()?;
             self.events.frontend_mut().reap_capture_source_reads();
             let iteration_now = next_iteration_now.take().unwrap_or_else(Instant::now);
             if self.events.dpms_topology.service_deadline(iteration_now) {
@@ -566,6 +589,7 @@ impl Session<'_, '_> {
                     || ui_development_due
                     || interactive_service_work_pending(&self.events, iteration_now),
             );
+            self.events.update_sleep_hold();
             let background_maintenance_due = self.background.maintenance.turn(
                 iteration_now,
                 self.events
@@ -575,6 +599,7 @@ impl Session<'_, '_> {
             );
             self.events.frontend_mut().settings.current_sensor_rotation =
                 self.output_configuration.sensor_rotation;
+            self.events.wake_orientation.expire(iteration_now);
             if let Some(orientation) = self.events.pending_orientation.take() {
                 orientation.update_rotation(&mut self.pending_sensor_rotation);
                 debug!(?orientation, rotation = ?self.pending_sensor_rotation, "observed device orientation");
@@ -582,6 +607,7 @@ impl Session<'_, '_> {
             if self.acknowledge_render_events()? {
                 continue;
             }
+            self.synchronize_rotation_offer()?;
             self.apply_pending_sensor_orientation(iteration_now)?;
             self.events.fingerprint.synchronize_sensor_transform(
                 self.events.authentication.as_deref(),
@@ -589,6 +615,7 @@ impl Session<'_, '_> {
             );
             self.synchronize_sensors();
             self.apply_pending_lid_position();
+            self.apply_phone_screen_setting();
             self.expire_output_confirmation(iteration_now);
             let current_output_snapshot = self.publish_output_control_updates()?;
             if let Some(reason) = self.events.lifecycle.shutdown_reason() {
@@ -705,6 +732,9 @@ impl Session<'_, '_> {
                     }
                 }
             }
+            self.events
+                .frontend_mut()
+                .synchronize_headset_leases(self.drm, self.drm_scanner.headsets());
             if self.events.output_control_dirty {
                 continue;
             }
@@ -763,6 +793,13 @@ impl Session<'_, '_> {
                     continue;
                 }
             }
+            if self
+                .events
+                .frontend_mut()
+                .process_widget_snapshots(self.renderer, false)?
+            {
+                self.events.scene_sync.mark_dirty();
+            }
             synchronize_flutter_scene_and_input(
                 &self.output_control,
                 self.flutter,
@@ -788,6 +825,7 @@ impl Session<'_, '_> {
                 &self.events,
                 &cursor_demand,
             );
+            self.compose_for_waiting_captures();
             frames::collect_flutter_output_damage_tracked(
                 self.flutter,
                 &mut self.frame_scheduler,
@@ -847,6 +885,12 @@ impl Session<'_, '_> {
             {
                 frontend.release_idle_capture_snapshots(self.renderer, background_started)?;
             }
+            if frontend
+                .resize_wake_deadline()
+                .is_some_and(|deadline| background_started >= deadline)
+            {
+                frontend.expire_resize_wakes(background_started);
+            }
 
             if self.begin_pending_screenshot_selection()? {
                 continue;
@@ -858,6 +902,16 @@ impl Session<'_, '_> {
             self.frame_scheduler.idle_ticks(!frames_wanted);
             let now = Instant::now();
             let any_powered = self.scanouts.iter().any(|scanout| scanout.powered);
+            let transitioned_to_dpms_off = self.heap_trim.any_output_powered && !any_powered;
+            if transitioned_to_dpms_off {
+                self.events
+                    .frontend_mut()
+                    .queue_persistence_widget_snapshots(now, true);
+            } else if !frames_wanted && any_powered {
+                self.events
+                    .frontend_mut()
+                    .queue_persistence_widget_snapshots(now, false);
+            }
             if self.heap_trim.should_trim(now, frames_wanted, any_powered) {
                 crate::trim_allocator_heap();
             }
@@ -876,8 +930,12 @@ impl Session<'_, '_> {
                 .map(|confirmation| confirmation.deadline)
                 .into_iter()
                 .chain(self.flutter_launcher.ui_development_deadline(now))
+                .chain(self.events.night_light.deadline(now))
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
+            }
+            if self.events.frontend().has_in_flight_widget_snapshots() {
+                dispatch_timeout = dispatch_timeout.min(Duration::from_millis(2));
             }
             self.install_pending_ready_fence_watches()?;
             // Events queued outside a client dispatch, such as a buffer
@@ -899,6 +957,10 @@ impl Session<'_, '_> {
     }
 
     fn shutdown(&mut self, restore_framebuffer: bool) -> Result<(), Box<dyn Error>> {
+        if let Some(frontend) = self.events.wayland.as_mut() {
+            frontend.queue_persistence_widget_snapshots(Instant::now(), true);
+            let _ = frontend.process_widget_snapshots(self.renderer, true);
+        }
         cancel_active_screenshot(
             &mut self.screenshot_manager,
             self.flutter,
@@ -1048,7 +1110,7 @@ pub(super) struct FlutterEventLoopContext<'a, 'event_loop> {
     pub(super) swapchain: &'a mut RenderSwapchains,
     pub(super) scanouts: &'a mut Vec<Scanout>,
     pub(super) restore_state: &'a mut RestoreState,
-    pub(super) drm_scanner: &'a mut DrmScanner<SimpleCrtcMapper>,
+    pub(super) drm_scanner: &'a mut ConnectorScanner,
     pub(super) allocator: &'a mut GbmAllocator<DrmDeviceFd>,
     pub(super) scanout_allocator: &'a mut ScanoutAllocator,
     pub(super) topology: &'a mut TopologyManager,
@@ -1104,7 +1166,9 @@ pub(super) fn run_flutter_event_loop(
                 .ok_or("Flutter session duration exceeds the monotonic clock range")
         })
         .transpose()?;
-    let system_controls = Some(SystemControls::new()?);
+    let system_controls = SystemControls::new()?;
+    system_controls.watch_audio_activity();
+    let system_controls = Some(system_controls);
     let notification_server = services::start_notification_server(event_loop)?;
     // The startup boundary owns the runtime; it stays alive for the whole
     // loop. A replacement that cannot start, nor restart the old shell,
@@ -1117,6 +1181,7 @@ pub(super) fn run_flutter_event_loop(
     let clipboard = initial_runtime.clipboard();
     let native_escape_shortcut = wayland.shortcuts.engine();
     let settings_path = wayland.settings.path().to_path_buf();
+    let defaults_paths = wayland.settings.defaults_watch_paths();
     let initial_theme_snapshot = portal_ipc.as_ref().map(|publisher| publisher.snapshot());
     let initial_settings_document_revision = output_control.settings_document_revision();
     let mut events = RuntimeState {
@@ -1145,6 +1210,12 @@ pub(super) fn run_flutter_event_loop(
     synchronize_fingerprint_unlock(&events);
     if let Err(error) = settings_watch::install(&event_loop.handle(), &settings_path) {
         warn!(%error, path = %settings_path.display(), "could not watch Denial settings for external edits");
+    }
+    // System defaults reload live too, in the directories that exist now.
+    for path in &defaults_paths {
+        if let Err(error) = settings_watch::install(&event_loop.handle(), path) {
+            warn!(%error, path = %path.display(), "could not watch the system settings defaults");
+        }
     }
     if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
         warn!(%error, "could not watch the power supplies for bypass charging");
@@ -1246,6 +1317,8 @@ pub(super) fn run_flutter_event_loop(
         pending_output_confirmation_success: VecDeque::new(),
         active_output_confirmation: None,
         pending_sensor_rotation,
+        taken_rotation: None,
+        turn_frame: orientation_sensor::TurnFrame::default(),
         sensors,
         outputs_disconnected: false,
         deadline,

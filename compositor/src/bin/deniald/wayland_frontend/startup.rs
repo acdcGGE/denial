@@ -64,6 +64,7 @@ impl WaylandFrontend {
         insets::init(&display_handle);
         exact_placement::init(&display_handle);
         pet::init(&display_handle);
+        widget::init(&display_handle);
         ambient::init(&display_handle);
         crate::fingerprint_presentation::init(&display_handle);
         crate::fingerprint_verify::init(&display_handle);
@@ -82,6 +83,10 @@ impl WaylandFrontend {
         let security_context = security_context::SecurityContextManager::new(&display_handle);
         let text_input = TextInputManager::new(&display_handle);
         let input_method = InputMethodManager::new(&display_handle);
+        let virtual_pointers = input::virtual_pointer::VirtualPointers::new(
+            &display_handle,
+            settings.automation_protocols(),
+        );
         let shm_state = ShmState::new::<RuntimeState>(&display_handle, vec![]);
         let dmabuf_state = DmabufState::new();
         // Syncobjs belong on a capable render device, which can be separate
@@ -98,21 +103,23 @@ impl WaylandFrontend {
             warn!("DRM syncobj eventfd is unavailable; retaining implicit DMA-BUF synchronization");
             None
         };
+        let headset_leases = headset_lease::HeadsetLeases::new(&display_handle, &display_device);
         let output_manager_state =
             OutputManagerState::new_with_xdg_output::<RuntimeState>(&display_handle);
         let data_device_state = DataDeviceState::new::<RuntimeState>(&display_handle);
+        let primary_selection_state = PrimarySelectionState::new::<RuntimeState>(&display_handle);
         // Clipboard owners such as wl-copy must be able to publish without
         // manufacturing a focused helper surface just to obtain an input
         // serial. Advertise both the standardized protocol and its widely
         // deployed wlroots predecessor so current and older tools work.
         let ext_data_control_state = ExtDataControlState::new::<RuntimeState, _>(
             &display_handle,
-            None,
+            Some(&primary_selection_state),
             security_context::is_unsandboxed_client,
         );
         let wlr_data_control_state = WlrDataControlState::new::<RuntimeState, _>(
             &display_handle,
-            None,
+            Some(&primary_selection_state),
             security_context::is_unsandboxed_client,
         );
         let mut seat_state = SeatState::new();
@@ -219,6 +226,7 @@ impl WaylandFrontend {
                 )
                     .into(),
                 powered: true,
+                client_powered: true,
             });
         }
         let pointer_location = super::scene_input::constrain_pointer_to_outputs(
@@ -286,6 +294,7 @@ impl WaylandFrontend {
             shm_state,
             dmabuf_state,
             drm_syncobj_state,
+            headset_leases,
             dmabuf_global: None,
             dmabuf_render_node: None,
             pending_dmabuf_imports: Vec::new(),
@@ -306,6 +315,8 @@ impl WaylandFrontend {
             scene_surface_windows_scratch: HashMap::new(),
             scene_layer_surface_roots: HashSet::new(),
             scene_layer_surface_roots_scratch: HashSet::new(),
+            scene_surface_widgets: HashSet::new(),
+            scene_surface_widgets_scratch: HashSet::new(),
             scene_elements_scratch: Vec::new(),
             scene_previous_index_scratch: HashMap::new(),
             window_membership_scratch: Vec::new(),
@@ -317,6 +328,7 @@ impl WaylandFrontend {
             parked_wallpaper_frame_roots: ParkedWallpaperRoots::default(),
             parked_wallpaper_shown_cache: std::cell::Cell::new(None),
             pending_input_method_frame_callbacks: HashSet::new(),
+            pending_widget_frame_callback_roots: HashSet::new(),
             local_windows: LocalFlutterWindows::default(),
             next_buffer_revision: 1,
             surfaces_by_id: HashMap::new(),
@@ -368,6 +380,7 @@ impl WaylandFrontend {
             cursor_output_scale: None,
             pending_cursor_position: None,
             flutter_touch_slots: HashSet::new(),
+            flutter_observed_touch_slots: HashMap::new(),
             client_touch_routes: HashMap::new(),
             edge_swipe_candidates: HashMap::new(),
             client_touch_frame_pending: false,
@@ -378,6 +391,8 @@ impl WaylandFrontend {
             flutter_repeat_key: None,
             cursor_entered_window: None,
             eis_connections: Vec::new(),
+            virtual_pointers,
+            virtual_keyboards: Default::default(),
             flutter_repeat_generation: 0,
             flutter_repeat_token: None,
             retired_keyboard_keys: HashSet::new(),
@@ -394,6 +409,8 @@ impl WaylandFrontend {
             _output_manager_state: output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
+            primary_selection: clipboard_io::PrimarySelectionTracker::default(),
             ext_data_control_state,
             wlr_data_control_state,
             popups,
@@ -410,18 +427,23 @@ impl WaylandFrontend {
             presentation,
             frame_timeline,
             pets: Default::default(),
+            widgets: Default::default(),
             ambient: Default::default(),
             mobile_shell: denial_core::environment::var("DENIAL_SHELL_PROFILE").as_deref()
                 == Ok("mobile"),
+            mobile_splits: Default::default(),
             last_press_output: None,
+            dark_panels: Vec::new(),
             idle_inhibitors,
             idle_inhibition_dirty: true,
             charge_hold_dirty: true,
             idle_inhibition_cached: false,
+            idle_notified: false,
             portal_idle_inhibit: false,
             idle_notifier,
             output_power,
             shortcuts_inhibit,
+            shortcut_recording: Default::default(),
             input_timestamps,
             gamma_control,
             color_management,

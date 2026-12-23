@@ -12,12 +12,14 @@ import 'configuration_client.dart';
 import 'context.dart';
 import 'displays_client.dart';
 import 'settings_document_client.dart';
+import 'widgets_client.dart';
 import 'windows_client.dart';
 
 final class BridgeEventsClient {
   BridgeEventsClient(
     this._context,
     this._windows,
+    this._widgets,
     this._displays,
     this._documents,
     this._configuration,
@@ -25,6 +27,7 @@ final class BridgeEventsClient {
 
   final BridgeContext _context;
   final BridgeWindowsClient _windows;
+  final BridgeWidgetsClient _widgets;
   final BridgeDisplaysClient _displays;
   final BridgeSettingsDocumentClient _documents;
   final BridgeConfigurationClient _configuration;
@@ -183,6 +186,19 @@ final class BridgeEventsClient {
             textBeforeCursor: payload.textBeforeCursor,
             textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
             enterAction: _decodeEnterAction(payload.enterAction),
+            selectionSerial: payload.selectionSerial,
+            selectionEditable: payload.selectionEditable,
+            selectionRect:
+                payload.hasSelectionRect &&
+                    payload.selectionWidth >= 0 &&
+                    payload.selectionHeight > 0
+                ? DenialSelectionRect(
+                    x: payload.selectionX.toDouble(),
+                    y: payload.selectionY.toDouble(),
+                    width: payload.selectionWidth.toDouble(),
+                    height: payload.selectionHeight.toDouble(),
+                  )
+                : null,
           );
           _currentTextInputState = state;
           _textInputStates.add(state);
@@ -220,6 +236,8 @@ final class BridgeEventsClient {
             _xembedTrayEvents.add(event);
           }
         }
+      } else if (payload is wire.WidgetEvent) {
+        _widgets.handleEvent(payload);
       } else if (payload is wire.SettingsResponse) {
         if (payload.kind == wire.SettingsResponseKind.Document) {
           _documents.handleResponse(decoded.requestId, payload);

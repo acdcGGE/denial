@@ -420,6 +420,10 @@ generated.ShortcutActionKind _shortcutActionToWire(
       generated.ShortcutActionKind.MoveToWorkspace7,
     DenialShortcutAction.moveToWorkspace8 =>
       generated.ShortcutActionKind.MoveToWorkspace8,
+    DenialShortcutAction.scrollLayoutUp =>
+      generated.ShortcutActionKind.ScrollLayoutUp,
+    DenialShortcutAction.scrollLayoutDown =>
+      generated.ShortcutActionKind.ScrollLayoutDown,
     DenialShortcutAction.moveToWorkspace9 =>
       generated.ShortcutActionKind.MoveToWorkspace9,
   };
@@ -540,6 +544,10 @@ DenialShortcutAction _shortcutActionFromWire(
       DenialShortcutAction.moveToWorkspace7,
     generated.ShortcutActionKind.MoveToWorkspace8 =>
       DenialShortcutAction.moveToWorkspace8,
+    generated.ShortcutActionKind.ScrollLayoutUp =>
+      DenialShortcutAction.scrollLayoutUp,
+    generated.ShortcutActionKind.ScrollLayoutDown =>
+      DenialShortcutAction.scrollLayoutDown,
     generated.ShortcutActionKind.MoveToWorkspace9 =>
       DenialShortcutAction.moveToWorkspace9,
   };
@@ -551,6 +559,7 @@ DenialShortcutInputKind _shortcutInputKindFromWire(
   return switch (kind) {
     generated.ShortcutInputKind.Key => DenialShortcutInputKind.key,
     generated.ShortcutInputKind.Gesture => DenialShortcutInputKind.gesture,
+    generated.ShortcutInputKind.Pointer => DenialShortcutInputKind.pointer,
   };
 }
 
@@ -575,6 +584,8 @@ DenialShortcutInputCategory _shortcutInputCategoryFromWire(
       DenialShortcutInputCategory.special,
     generated.ShortcutInputCategory.Gesture =>
       DenialShortcutInputCategory.gesture,
+    generated.ShortcutInputCategory.Pointer =>
+      DenialShortcutInputCategory.pointer,
   };
 }
 
@@ -660,7 +671,8 @@ bool _nativePayloadType(generated.PayloadTypeId type) {
       type == generated.PayloadTypeId.TextPrediction ||
       type == generated.PayloadTypeId.DesktopNotificationEvent ||
       type == generated.PayloadTypeId.SettingsResponse ||
-      type == generated.PayloadTypeId.XEmbedTrayEvent;
+      type == generated.PayloadTypeId.XEmbedTrayEvent ||
+      type == generated.PayloadTypeId.WidgetEvent;
 }
 
 DenialSurfaceLayer _decodeSurfaceLayer(generated.SurfaceLayer layer) {
@@ -789,20 +801,4 @@ bool _validSurfaceLayer(DenialSurfaceLayer layer) {
               layer.height > 0 &&
               layer.textureSourceWidth > 0.0 &&
               layer.textureSourceHeight > 0.0));
-}
-
-int _compareInputWindows(InputWindowRegion left, InputWindowRegion right) {
-  final zOrder = right.z.compareTo(left.z);
-  return zOrder != 0
-      ? zOrder
-      : right.targetSurfaceId.compareTo(left.targetSurfaceId);
-}
-
-bool _inputWindowsAreOrdered(List<InputWindowRegion> windows) {
-  for (var index = 1; index < windows.length; index += 1) {
-    if (_compareInputWindows(windows[index - 1], windows[index]) > 0) {
-      return false;
-    }
-  }
-  return true;
 }

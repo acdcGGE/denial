@@ -82,6 +82,51 @@ impl FlutterRuntime {
         Ok(delivered)
     }
 
+    pub fn flutter_copy_selection(&self) -> Option<String> {
+        self.text_input.selected_text()
+    }
+
+    pub fn flutter_cut_selection(&mut self) -> Result<Option<String>, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let (selected, messages) = self.text_input.cut_selected();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(selected)
+    }
+
+    pub fn flutter_paste_text(&mut self, text: &str) -> Result<bool, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let messages = self.text_input.paste_text(text);
+        let delivered = !messages.is_empty();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(delivered)
+    }
+
+    pub fn flutter_select_all(&mut self) -> Result<bool, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let messages = self.text_input.select_all();
+        let delivered = !messages.is_empty();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(delivered)
+    }
+
     pub fn drain_notification_commands(
         &mut self,
     ) -> impl Iterator<Item = wire::NotificationCommand> + '_ {
@@ -96,6 +141,21 @@ impl FlutterRuntime {
 
     pub fn drain_settings_commands(&mut self) -> impl Iterator<Item = wire::SettingsCommand> + '_ {
         self.wire.drain_settings_commands()
+    }
+
+    pub fn drain_widget_commands(&mut self) -> impl Iterator<Item = wire::WidgetCommand> + '_ {
+        self.wire.drain_widget_commands()
+    }
+
+    pub fn send_widget_event(&mut self, event: &wire::WidgetEvent) -> Result<(), Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let encoded = self.wire.encode_widget_event(event)?;
+        engine.send_platform_message(wire::TO_FLUTTER_CHANNEL, encoded)?;
+        Ok(())
     }
 
     pub fn take_plugin_actions(&mut self) -> Option<crate::plugin_actions::ActionCatalog> {
@@ -197,6 +257,37 @@ impl FlutterRuntime {
 
     pub fn take_ambient_display_ready(&mut self) -> bool {
         std::mem::take(&mut self.pending_ambient_display_ready)
+    }
+
+    /// The shell's backdrop sample requests changed since the last call, or
+    /// a sample the last frames of a motion went past is due.
+    pub fn take_backdrop_sample_redraw(&mut self, now: Instant) -> bool {
+        let changed = std::mem::take(&mut self.pending_backdrop_redraw);
+        let catch_up = self.backdrop_sampling && self.handler.take_backdrop_sample_catch_up(now);
+        changed || catch_up
+    }
+
+    /// When a still screen wants a frame for a backdrop sample.
+    pub(super) fn backdrop_sample_catch_up_at(&self) -> Option<Instant> {
+        self.backdrop_sampling
+            .then(|| self.handler.backdrop_sample_catch_up_at())
+            .flatten()
+    }
+
+    /// Sends the backdrop samples Stagecraft took since the last call.
+    pub fn forward_backdrop_samples(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.backdrop_sampling {
+            return Ok(());
+        }
+        let samples = self.handler.take_backdrop_samples();
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let packet = crate::backdrop_sample::encode_samples(&samples);
+        self.host()
+            .engine()
+            .send_platform_message(crate::backdrop_sample::STATE_CHANNEL, &packet)?;
+        Ok(())
     }
 
     pub fn take_ambient_display_redraw(&mut self) -> bool {
@@ -606,6 +697,8 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(AUDIO_DEVICES_STATE_CHANNEL, &packet)?;
             }
+            // Only the idle policy follows it.
+            crate::system_controls::SystemControlEvent::AudioActivity(_) => {}
             crate::system_controls::SystemControlEvent::AudioInputs(inputs) => {
                 let mut packet = vec![inputs.level_percent.min(100), u8::from(inputs.muted)];
                 push_audio_devices(&mut packet, &inputs.devices)?;
@@ -642,6 +735,23 @@ impl FlutterRuntime {
                     .send_platform_message(FLASHLIGHT_STATE_CHANNEL, &packet)?;
             }
         }
+        Ok(())
+    }
+
+    pub fn drain_activation_token_requests(&mut self) -> impl Iterator<Item = u64> + '_ {
+        self.pending_activation_tokens.drain(..)
+    }
+
+    /// Answers the shell's activation token request `id`.
+    pub fn send_activation_token(&mut self, id: u64, token: &str) -> Result<(), Box<dyn Error>> {
+        let mut packet = Vec::with_capacity(8 + token.len());
+        packet.extend_from_slice(&id.to_le_bytes());
+        packet.extend_from_slice(token.as_bytes());
+        self.host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine()
+            .send_platform_message(ACTIVATION_TOKEN_STATE_CHANNEL, &packet)?;
         Ok(())
     }
 
@@ -757,6 +867,22 @@ impl FlutterRuntime {
             .engine()
             .send_platform_message(crate::fcitx_keyboard::STATE_CHANNEL, payload)?;
         Ok(())
+    }
+
+    /// Tells the shell which turn the rotation lock keeps back, when it
+    /// changed. The shell counts from none.
+    pub(crate) fn publish_rotation_offer(&mut self, turns: u8) -> Result<(), Box<dyn Error>> {
+        if turns != self.published_rotation_offer {
+            self.host()
+                .engine()
+                .send_platform_message(crate::orientation_sensor::OFFER_CHANNEL, &[turns])?;
+            self.published_rotation_offer = turns;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_accepted_rotation_offer(&mut self) -> Option<u8> {
+        self.accepted_rotation_offer.take()
     }
 
     pub(crate) fn publish_weather(

@@ -135,6 +135,153 @@ class ShellWeatherSettings {
   int get hashCode => Object.hash(mode, country, city);
 }
 
+/// Night light (`display.nightLight`): a warmer white that deniald puts in
+/// each display's color stages. The Settings app sets when it shows and how
+/// warm it gets; the shade's tile turns it on and off.
+@immutable
+class ShellNightLightSettings {
+  const ShellNightLightSettings({
+    this.enabled = false,
+    this.schedule = ShellNightLightSchedule.always,
+    this.from = '21:00',
+    this.to = '07:00',
+    this.warmth = 0.4,
+  });
+
+  /// The switch. With a schedule, night light shows only inside it; while a
+  /// gamma client such as wlsunset runs, it shows or hides that client's
+  /// tint instead.
+  final bool enabled;
+  final ShellNightLightSchedule schedule;
+
+  /// `HH:MM`, for [ShellNightLightSchedule.times], and for
+  /// [ShellNightLightSchedule.sun] where the timezone has no place.
+  final String from;
+  final String to;
+
+  /// 0 (6500 K) to 1 (2000 K).
+  final double warmth;
+
+  ShellNightLightSettings copyWith({bool? enabled}) {
+    return ShellNightLightSettings(
+      enabled: enabled ?? this.enabled,
+      schedule: schedule,
+      from: from,
+      to: to,
+      warmth: warmth,
+    );
+  }
+
+  Map<String, Object> toJson() {
+    return <String, Object>{
+      'enabled': enabled,
+      'schedule': schedule.name,
+      'from': from,
+      'to': to,
+      'warmth': warmth,
+    };
+  }
+
+  factory ShellNightLightSettings.fromJson(Object? raw) {
+    const defaults = ShellNightLightSettings();
+    final json = _map(raw);
+    final schedule = json['schedule'];
+    final warmth = json['warmth'];
+    return ShellNightLightSettings(
+      enabled: json['enabled'] is bool
+          ? json['enabled'] as bool
+          : defaults.enabled,
+      schedule: ShellNightLightSchedule.values.firstWhere(
+        (value) => value.name == schedule,
+        orElse: () => defaults.schedule,
+      ),
+      from: json['from'] is String ? json['from'] as String : defaults.from,
+      to: json['to'] is String ? json['to'] as String : defaults.to,
+      warmth: warmth is num && warmth.isFinite
+          ? warmth.toDouble().clamp(0.0, 1.0)
+          : defaults.warmth,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is ShellNightLightSettings &&
+        other.enabled == enabled &&
+        other.schedule == schedule &&
+        other.from == from &&
+        other.to == to &&
+        other.warmth == warmth;
+  }
+
+  @override
+  int get hashCode => Object.hash(enabled, schedule, from, to, warmth);
+}
+
+/// When night light shows while it is on.
+enum ShellNightLightSchedule {
+  /// Whenever it is on.
+  always,
+
+  /// From `from` to `to`.
+  times,
+
+  /// From sunset to sunrise where the timezone is.
+  sun,
+}
+
+/// The display settings deniald acts on. The Settings app shows them on its
+/// Display page; the shade's display dialog changes them too.
+@immutable
+class ShellDisplaySettings {
+  const ShellDisplaySettings({
+    this.automaticBrightness = false,
+    this.nightLight = const ShellNightLightSettings(),
+  });
+
+  /// The built-in panel's brightness follows the light around it.
+  final bool automaticBrightness;
+
+  final ShellNightLightSettings nightLight;
+
+  ShellDisplaySettings copyWith({
+    bool? automaticBrightness,
+    ShellNightLightSettings? nightLight,
+  }) {
+    return ShellDisplaySettings(
+      automaticBrightness: automaticBrightness ?? this.automaticBrightness,
+      nightLight: nightLight ?? this.nightLight,
+    );
+  }
+
+  Map<String, Object> toJson() {
+    return <String, Object>{
+      'automaticBrightness': automaticBrightness,
+      'nightLight': nightLight.toJson(),
+    };
+  }
+
+  factory ShellDisplaySettings.fromJson(Object? raw) {
+    const defaults = ShellDisplaySettings();
+    final json = _map(raw);
+    return ShellDisplaySettings(
+      automaticBrightness: json['automaticBrightness'] is bool
+          ? json['automaticBrightness'] as bool
+          : defaults.automaticBrightness,
+      nightLight: ShellNightLightSettings.fromJson(json['nightLight']),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is ShellDisplaySettings &&
+        other.automaticBrightness == automaticBrightness &&
+        other.nightLight == nightLight;
+  }
+
+  @override
+  int get hashCode => Object.hash(automaticBrightness, nightLight);
+}
+
 @immutable
 class ShellLocalizationSettings {
   const ShellLocalizationSettings({
@@ -211,6 +358,7 @@ class ShellAppearanceSettings {
     this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
+    this.focusedWindowBorderWidth = defaultFocusedWindowBorderWidth,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
     this.cursorSize = shellCursorDefaultSize,
@@ -267,6 +415,13 @@ class ShellAppearanceSettings {
 
   static const double defaultHomeLabelSize = 13;
   final bool focusedWindowBorderEnabled;
+
+  /// How wide the focused window's border is, in logical pixels. The desktop
+  /// rounds it to whole pixels of the screen the window is on, at least one.
+  final double focusedWindowBorderWidth;
+  static const double defaultFocusedWindowBorderWidth = 1;
+  static const double minFocusedWindowBorderWidth = 1;
+  static const double maxFocusedWindowBorderWidth = 8;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
   final double cursorSize;
@@ -299,6 +454,7 @@ class ShellAppearanceSettings {
     bool? windowTransparencyAccepted,
     double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
+    double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     double? cursorSize,
@@ -333,6 +489,8 @@ class ShellAppearanceSettings {
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
+      focusedWindowBorderWidth:
+          focusedWindowBorderWidth ?? this.focusedWindowBorderWidth,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
       unfocusedWindowOpacity:
           unfocusedWindowOpacity ?? this.unfocusedWindowOpacity,
@@ -366,6 +524,7 @@ class ShellAppearanceSettings {
       'windowTransparencyAccepted': windowTransparencyAccepted,
       'homeLabelSize': homeLabelSize,
       'focusedWindowBorderEnabled': focusedWindowBorderEnabled,
+      'focusedWindowBorderWidth': focusedWindowBorderWidth,
       'focusedWindowOpacity': focusedWindowOpacity,
       'unfocusedWindowOpacity': unfocusedWindowOpacity,
       'cursorSize': cursorSize,
@@ -397,6 +556,7 @@ class ShellAppearanceSettings {
         other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
+        other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
         other.cursorSize == cursorSize &&
@@ -427,7 +587,7 @@ class ShellAppearanceSettings {
       windowTransparencyAccepted,
       homeLabelSize,
     ),
-    focusedWindowBorderEnabled,
+    Object.hash(focusedWindowBorderEnabled, focusedWindowBorderWidth),
     focusedWindowOpacity,
     unfocusedWindowOpacity,
     cursorSize,
@@ -701,12 +861,21 @@ class ShellOverlaySettings {
       height: 74,
       margin: 10,
     ),
+    this.openOverFullscreen = true,
   });
 
   final ShellPopupPlacement launcher;
   final ShellPopupPlacement dashboard;
   final ShellPopupPlacement notifications;
   final ShellPopupPlacement systemHud;
+
+  /// Whether the screen edges open the launcher and the dashboard while a
+  /// full-screen window shows on the output that holds them
+  /// (`overlays.openOverFullscreen`). Off, their hover and swipe strips
+  /// rest there until the window leaves full screen, so the pointer and the
+  /// fingers at the edge stay with the window. Shortcuts still open them. On
+  /// by default.
+  final bool openOverFullscreen;
 
   ShellPopupPlacement placementFor(ShellOverlaySurface surface) {
     return switch (surface) {
@@ -722,6 +891,7 @@ class ShellOverlaySettings {
     ShellPopupPlacement placement,
   ) {
     return ShellOverlaySettings(
+      openOverFullscreen: openOverFullscreen,
       launcher: surface == ShellOverlaySurface.launcher ? placement : launcher,
       dashboard: surface == ShellOverlaySurface.dashboard
           ? placement
@@ -741,7 +911,18 @@ class ShellOverlaySettings {
       'dashboard': _placementToJson(dashboard),
       'notifications': _placementToJson(notifications),
       'systemHud': _placementToJson(systemHud),
+      'openOverFullscreen': openOverFullscreen,
     };
+  }
+
+  ShellOverlaySettings copyWith({bool? openOverFullscreen}) {
+    return ShellOverlaySettings(
+      launcher: launcher,
+      dashboard: dashboard,
+      notifications: notifications,
+      systemHud: systemHud,
+      openOverFullscreen: openOverFullscreen ?? this.openOverFullscreen,
+    );
   }
 
   @override
@@ -750,12 +931,18 @@ class ShellOverlaySettings {
         other.launcher == launcher &&
         other.dashboard == dashboard &&
         other.notifications == notifications &&
-        other.systemHud == systemHud;
+        other.systemHud == systemHud &&
+        other.openOverFullscreen == openOverFullscreen;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(launcher, dashboard, notifications, systemHud);
+  int get hashCode => Object.hash(
+    launcher,
+    dashboard,
+    notifications,
+    systemHud,
+    openOverFullscreen,
+  );
 }
 
 /// Which side of a tablet's landscape lock screen keeps the PIN pad.
@@ -918,10 +1105,13 @@ class ShellPowerSettings {
     this.idleDpmsTimeoutSeconds = 15 * 60,
     this.idleSuspendEnabled = false,
     this.idleSuspendTimeoutSeconds = 30 * 60,
-    this.suspendMode = SuspendMode.deep,
+    // The mode the kernel booted with: a host that does not resume from
+    // deep sleep only gets it when someone chooses it.
+    this.suspendMode = SuspendMode.systemDefault,
     this.idleSleep = IdleSleep.suspend,
     this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
+    this.phoneScreenWithMonitor = true,
   });
 
   /// Idle timeouts are whole seconds, from half a minute to two hours.
@@ -955,6 +1145,11 @@ class ShellPowerSettings {
   /// locking on or off there, and the idle lock timeout has no say.
   final int screenOffLockDelaySeconds;
 
+  /// A phone's screen stays on beside a monitor. Off, a monitor that shows
+  /// the desktop turns the phone's screen off, as a closed lid does, until
+  /// it is unplugged.
+  final bool phoneScreenWithMonitor;
+
   ShellPowerSettings copyWith({
     PowerButtonAction? powerButtonAction,
     PowerButtonLongPressAction? powerButtonLongPressAction,
@@ -968,6 +1163,7 @@ class ShellPowerSettings {
     IdleSleep? idleSleep,
     ShellBatteryIdleSettings? onBattery,
     int? screenOffLockDelaySeconds,
+    bool? phoneScreenWithMonitor,
   }) {
     return ShellPowerSettings(
       powerButtonAction: powerButtonAction ?? this.powerButtonAction,
@@ -987,6 +1183,8 @@ class ShellPowerSettings {
       onBattery: onBattery ?? this.onBattery,
       screenOffLockDelaySeconds:
           screenOffLockDelaySeconds ?? this.screenOffLockDelaySeconds,
+      phoneScreenWithMonitor:
+          phoneScreenWithMonitor ?? this.phoneScreenWithMonitor,
     );
   }
 
@@ -1004,6 +1202,7 @@ class ShellPowerSettings {
       'idleSleep': idleSleep.name,
       'onBattery': onBattery.toJson(),
       'screenOffLockDelaySeconds': screenOffLockDelaySeconds,
+      'phoneScreenWithMonitor': phoneScreenWithMonitor,
     };
   }
 
@@ -1021,7 +1220,8 @@ class ShellPowerSettings {
         other.suspendMode == suspendMode &&
         other.idleSleep == idleSleep &&
         other.onBattery == onBattery &&
-        other.screenOffLockDelaySeconds == screenOffLockDelaySeconds;
+        other.screenOffLockDelaySeconds == screenOffLockDelaySeconds &&
+        other.phoneScreenWithMonitor == phoneScreenWithMonitor;
   }
 
   @override
@@ -1038,6 +1238,7 @@ class ShellPowerSettings {
     idleSleep,
     onBattery,
     screenOffLockDelaySeconds,
+    phoneScreenWithMonitor,
   );
 
   /// The idle timeouts that apply now: the battery ones while a computer
@@ -1345,10 +1546,15 @@ class ShellOskSettings {
     this.predictionLanguages = const <String>['en'],
     this.activePredictionLanguage,
     this.resizeApps = false,
+    this.split = true,
   });
 
   final bool autocorrect;
   final bool keyPopup;
+
+  /// A keyboard on a view wide enough for it parts in two halves, one under
+  /// each thumb. Off, it stays one board across the view.
+  final bool split;
 
   /// deniald resizes the phone app the keyboard types into to the space
   /// above it, once per keyboard motion, instead of the keyboard covering it.
@@ -1399,6 +1605,7 @@ class ShellOskSettings {
     String? activePredictionLanguage,
     bool clearActivePredictionLanguage = false,
     bool? resizeApps,
+    bool? split,
   }) {
     return ShellOskSettings(
       autocorrect: autocorrect ?? this.autocorrect,
@@ -1408,6 +1615,7 @@ class ShellOskSettings {
           ? null
           : activePredictionLanguage ?? this.activePredictionLanguage,
       resizeApps: resizeApps ?? this.resizeApps,
+      split: split ?? this.split,
     );
   }
 
@@ -1417,6 +1625,7 @@ class ShellOskSettings {
     'predictionLanguages': predictionLanguages,
     'activePredictionLanguage': activePredictionLanguage,
     'resizeApps': resizeApps,
+    'split': split,
   };
 
   factory ShellOskSettings.fromJson(Object? value) {
@@ -1459,6 +1668,7 @@ class ShellOskSettings {
       resizeApps: json['resizeApps'] is bool
           ? json['resizeApps'] as bool
           : defaults.resizeApps,
+      split: json['split'] is bool ? json['split'] as bool : defaults.split,
     );
   }
 
@@ -1469,7 +1679,8 @@ class ShellOskSettings {
         other.keyPopup == keyPopup &&
         listEquals(other.predictionLanguages, predictionLanguages) &&
         other.activePredictionLanguage == activePredictionLanguage &&
-        other.resizeApps == resizeApps;
+        other.resizeApps == resizeApps &&
+        other.split == split;
   }
 
   @override
@@ -1479,6 +1690,7 @@ class ShellOskSettings {
     Object.hashAll(predictionLanguages),
     activePredictionLanguage,
     resizeApps,
+    split,
   );
 }
 
@@ -1716,6 +1928,7 @@ class ShellSettings {
     this.applicationEnvironment = const ShellApplicationEnvironmentSettings(),
     this.phoneTriggers = const ShellPhoneTriggerSettings(),
     this.weather = const ShellWeatherSettings(),
+    this.display = const ShellDisplaySettings(),
     this.plugins = const ShellPluginSettings(),
   });
 
@@ -1737,6 +1950,7 @@ class ShellSettings {
   final ShellApplicationEnvironmentSettings applicationEnvironment;
   final ShellPhoneTriggerSettings phoneTriggers;
   final ShellWeatherSettings weather;
+  final ShellDisplaySettings display;
   final ShellPluginSettings plugins;
 
   ShellSettings copyWith({
@@ -1754,6 +1968,7 @@ class ShellSettings {
     ShellApplicationEnvironmentSettings? applicationEnvironment,
     ShellPhoneTriggerSettings? phoneTriggers,
     ShellWeatherSettings? weather,
+    ShellDisplaySettings? display,
     ShellPluginSettings? plugins,
   }) {
     return ShellSettings(
@@ -1772,6 +1987,7 @@ class ShellSettings {
           applicationEnvironment ?? this.applicationEnvironment,
       phoneTriggers: phoneTriggers ?? this.phoneTriggers,
       weather: weather ?? this.weather,
+      display: display ?? this.display,
       plugins: plugins ?? this.plugins,
     );
   }
@@ -1875,6 +2091,10 @@ class ShellSettings {
       patch['weather'] = weather.toJson();
     }
 
+    if (display != previous.display) {
+      patch['display'] = display.toJson();
+    }
+
     if (plugins != previous.plugins) {
       patch['plugins'] = <String, Object>{
         for (final MapEntry(:key, :value) in plugins.values.entries)
@@ -1902,6 +2122,7 @@ class ShellSettings {
       'applicationEnvironment': applicationEnvironment.toJson(),
       'phoneTriggers': phoneTriggers.toJson(),
       'weather': weather.toJson(),
+      'display': display.toJson(),
       'plugins': plugins.toJson(),
     };
   }
@@ -2077,6 +2298,12 @@ class ShellSettings {
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
             : defaults.appearance.focusedWindowBorderEnabled,
+        focusedWindowBorderWidth: _number(
+          appearanceJson['focusedWindowBorderWidth'],
+          defaults.appearance.focusedWindowBorderWidth,
+          ShellAppearanceSettings.minFocusedWindowBorderWidth,
+          ShellAppearanceSettings.maxFocusedWindowBorderWidth,
+        ),
         focusedWindowOpacity: _number(
           appearanceJson['focusedWindowOpacity'],
           defaults.appearance.focusedWindowOpacity,
@@ -2207,6 +2434,9 @@ class ShellSettings {
           minWidth: 220,
           minHeight: 64,
         ),
+        openOverFullscreen: overlaysJson['openOverFullscreen'] is bool
+            ? overlaysJson['openOverFullscreen'] as bool
+            : defaults.overlays.openOverFullscreen,
       ),
       animations: ShellAnimationSettings(
         windowCloseEffect: _enumValue(
@@ -2340,6 +2570,9 @@ class ShellSettings {
           0,
           ShellPowerSettings.maximumScreenOffLockDelaySeconds,
         ),
+        phoneScreenWithMonitor: powerJson['phoneScreenWithMonitor'] is bool
+            ? powerJson['phoneScreenWithMonitor'] as bool
+            : defaults.power.phoneScreenWithMonitor,
       ),
       notifications: ShellNotificationSettings.fromJson(json['notifications']),
       sound: ShellSoundSettings.fromJson(json['sound']),
@@ -2350,6 +2583,7 @@ class ShellSettings {
       ),
       phoneTriggers: ShellPhoneTriggerSettings.fromJson(json['phoneTriggers']),
       weather: ShellWeatherSettings.fromJson(json['weather']),
+      display: ShellDisplaySettings.fromJson(json['display']),
       plugins: ShellPluginSettings.fromJson(json['plugins']),
     );
   }
@@ -2371,6 +2605,7 @@ class ShellSettings {
         other.applicationEnvironment == applicationEnvironment &&
         other.phoneTriggers == phoneTriggers &&
         other.weather == weather &&
+        other.display == display &&
         other.plugins == plugins;
   }
 
@@ -2390,6 +2625,7 @@ class ShellSettings {
     applicationEnvironment,
     phoneTriggers,
     weather,
+    display,
     plugins,
   );
 }

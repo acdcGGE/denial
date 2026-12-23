@@ -1,5 +1,7 @@
 //! Flutter engine startup, input ingress, lifecycle, and task reception.
 
+use std::ffi::OsStr;
+
 use super::*;
 
 #[cfg(test)]
@@ -225,6 +227,7 @@ impl FlutterRuntime {
         // the scene extended, and Impeller must keep its range.
         let project = EngineProject {
             float_color: crate::output_color::scene_encoding().extended,
+            persistent_cache_path: resolve_impeller_cache_dir(),
             ..factory.project.clone()
         };
         let host = EngineHost::start_with_library_and_priority_setter(
@@ -312,6 +315,8 @@ impl FlutterRuntime {
             clipboard,
             published_clipboard_revision: 0,
             published_weather_revision: 0,
+            published_rotation_offer: 0,
+            accepted_rotation_offer: None,
             system_commands: system_command::SystemCommandHandler::new(
                 wayland_display,
                 x11_display,
@@ -321,6 +326,7 @@ impl FlutterRuntime {
             pending_audio_requests: VecDeque::with_capacity(16),
             pending_brightness_requests: VecDeque::with_capacity(16),
             pending_flashlight_requests: VecDeque::with_capacity(8),
+            pending_activation_tokens: VecDeque::with_capacity(MAX_PENDING_ACTIVATION_TOKENS),
             pending_software_dimming_requests: VecDeque::with_capacity(16),
             pending_ui_development_commands: VecDeque::with_capacity(8),
             input_deck_commands: VecDeque::new(),
@@ -330,6 +336,8 @@ impl FlutterRuntime {
             pending_display_power: None,
             pending_ambient_display_ready: false,
             pending_ambient_display_redraw: false,
+            backdrop_sampling: false,
+            pending_backdrop_redraw: false,
             pending_user_verification: VecDeque::new(),
             pending_vm_service_uri: None,
             generation,
@@ -668,6 +676,7 @@ impl FlutterRuntime {
             .into_iter()
             .chain(self.cursor_scene.deadline)
             .chain(self.retiring_native_textures.values().copied())
+            .chain(self.backdrop_sample_catch_up_at())
             .min()
             .map(|deadline| deadline.saturating_duration_since(now));
         task.into_iter()
@@ -686,6 +695,13 @@ impl FlutterRuntime {
         let ready = self.handler.take_ready_frame(output_available);
         self.frame_ready_observed = self.handler.has_ready_frames();
         ready
+    }
+
+    /// Queues a compositor-thread retained scene replay frame for handoff once
+    /// the output's Ready slot opens under `DENIAL_RENDER_AHEAD`.
+    pub(crate) fn enqueue_retained_ready_frame(&mut self, ready: ReadyOutputFrame) {
+        self.handler.enqueue_ready_frame(ready);
+        self.frame_ready_observed = true;
     }
 
     pub fn take_noop_renders(&mut self, complete: impl FnMut(OutputId, u64)) {
@@ -723,4 +739,59 @@ impl FlutterRuntime {
         );
         Ok(())
     }
+}
+
+fn gpu_cache_dir_from(
+    gpu_cache_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = gpu_cache_dir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(dir);
+    }
+    let base = xdg_cache_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })?;
+    Some(base.join("denial"))
+}
+
+fn prepare_impeller_cache_dir(
+    gpu_cache_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let path = gpu_cache_dir_from(gpu_cache_dir, xdg_cache_home, home)?.join("impeller");
+    if path.is_dir() {
+        return Some(path);
+    }
+    match std::fs::create_dir_all(&path) {
+        Ok(()) => Some(path),
+        Err(error) => {
+            debug!(
+                path = %path.display(),
+                %error,
+                "could not prepare Flutter Impeller persistent cache directory; continuing without persistent cache"
+            );
+            None
+        }
+    }
+}
+
+fn resolve_impeller_cache_dir() -> Option<PathBuf> {
+    prepare_impeller_cache_dir(
+        std::env::var_os("DENIAL_GPU_CACHE_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }

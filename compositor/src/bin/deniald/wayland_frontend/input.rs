@@ -38,8 +38,10 @@ use tracing::{info, warn};
 use super::super::PendingWindowEvent;
 use super::super::lifecycle::ShutdownReason;
 use super::super::native_shortcut::{
-    ShortcutAction, ShortcutDisposition, ShortcutGesture, ShortcutTarget,
+    ShortcutAction, ShortcutDisposition, ShortcutGesture, ShortcutTarget, is_shortcut_button,
+    wheel_turn,
 };
+use super::super::output_policy::is_internal_panel;
 use super::super::settings::KeyboardSettings;
 use super::super::settings::{MouseSettings, TouchpadSettings};
 use super::super::window_grab::{
@@ -50,7 +52,9 @@ use super::super::window_layout::{LayoutDirection, LayoutResizeEdges};
 use super::super::wire::{
     InputLayoutSnapshot, InputWindowRegion, WindowPlacementChange, WindowPlacementPhase,
 };
-use super::super::{RuntimeState, logical_axis_scroll_delta};
+use super::super::{
+    RuntimeState, V120_UNITS_PER_WHEEL_STEP, WHEEL_ANGLE_PER_STEP, logical_axis_scroll_delta,
+};
 use super::ClientSurface;
 use super::FastRectHit;
 use super::FlutterPointerPress;
@@ -66,6 +70,8 @@ use super::touch_gestures::{
 pub(super) mod edge_swipe;
 #[path = "input/eis.rs"]
 pub(super) mod eis;
+#[path = "input/emulated.rs"]
+mod emulated;
 #[path = "input/fcitx.rs"]
 mod fcitx;
 #[path = "input/flutter_route.rs"]
@@ -74,15 +80,67 @@ pub(super) mod flutter_route;
 mod tablet;
 #[path = "input/trigger_touch.rs"]
 mod trigger_touch;
+#[path = "input/virtual_keyboard.rs"]
+pub(super) mod virtual_keyboard;
+#[path = "input/virtual_pointer.rs"]
+pub(super) mod virtual_pointer;
 
 pub(super) use flutter_route::begin_shell_window_grab;
+pub(super) use flutter_route::claim_widget_touch;
 use flutter_route::process_flutter_input_event;
 pub(crate) use flutter_route::reconcile_flutter_pointer_route;
 pub(super) use flutter_route::release_client_geometry_for_shell_grab;
 
 /// Cancel the whole client sequence before retiring any of its surface routes.
 /// wl_touch.cancel is client-wide, not a per-slot or per-surface event.
+/// For widget surfaces (`denial-widget-v1`), use per-instance `cancel_touch`
+/// and silently retire those slots instead so other surfaces on the same client
+/// connection remain unaffected.
 pub(super) fn cancel_touch_for_surface(state: &mut RuntimeState, surface: &WlSurface) -> bool {
+    let widget_id = state.frontend().widgets.widget_id_for_surface(surface);
+    if let Some(widget_id) = widget_id {
+        let (touch, widget_slots, affected) = {
+            let frontend = state.frontend();
+            let touch = frontend.seat.get_touch().expect("seat has no touch");
+            let widget_slots: Vec<i32> = frontend
+                .client_touch_routes
+                .iter()
+                .filter_map(|(&slot, route)| (route.widget_id == Some(widget_id)).then_some(slot))
+                .collect();
+            let grab_matches = touch
+                .with_grab(|_, grab| {
+                    grab.downcast_ref::<denial_core::touch_grab::TouchSessionGrab<RuntimeState>>()
+                        .and_then(|grab| grab.focus())
+                        .is_some_and(|focus| {
+                            frontend.widgets.widget_id_for_surface(focus) == Some(widget_id)
+                        })
+                })
+                .unwrap_or(false);
+            let affected = !widget_slots.is_empty() || grab_matches;
+            (touch, widget_slots, affected)
+        };
+        if affected {
+            let retire_slots: Vec<smithay::backend::input::TouchSlot> = widget_slots
+                .iter()
+                .map(|&slot| Some(slot as u32).into())
+                .collect();
+            denial_core::touch_grab::retire_touch_slots(&touch, state, &retire_slots);
+            let frontend = state.frontend_mut();
+            for slot in widget_slots {
+                frontend.client_touch_routes.remove(&slot);
+                frontend.edge_swipe_candidates.remove(&slot);
+                if frontend.flutter_observed_touch_slots.remove(&slot).is_some() {
+                    frontend.flutter_touch_slots.insert(slot);
+                }
+            }
+            if frontend.client_touch_routes.is_empty() {
+                frontend.client_touch_frame_pending = false;
+            }
+            frontend.widgets.send_cancel_touch(widget_id);
+        }
+        return affected;
+    }
+
     let frontend = state.frontend();
     let touch = frontend.seat.get_touch().expect("seat has no touch");
     let belongs_to_surface = |focus: &WlSurface| {
@@ -145,6 +203,37 @@ fn resolve_touch_output_index(
                 .iter()
                 .position(|output| output.logical_geometry == frontend.touch_bounds)
         })
+}
+
+/// Whether `device` is the touchscreen of a built-in panel that the display
+/// policy keeps dark: covered by the lid or a monitor, or left off by
+/// `disabled=`. Its contacts do nothing, as on a panel that is asleep; they
+/// never land on another output where the user cannot see them.
+fn touchscreen_on_dark_panel(frontend: &WaylandFrontend, device: &LibinputDevice) -> bool {
+    !frontend.dark_panels.is_empty()
+        && touch_on_dark_panel(
+            device.output_name().as_deref(),
+            &frontend.dark_panels,
+            frontend
+                .outputs
+                .iter()
+                .map(|output| output.connector.as_str()),
+        )
+}
+
+/// The rule behind [`touchscreen_on_dark_panel`]. An output binding names
+/// the panel a touchscreen belongs to. Without one, a touchscreen belongs to
+/// the built-in panel, as [`resolve_touch_output_index`] maps it, and is dark
+/// while no built-in panel is `lit`.
+fn touch_on_dark_panel<'a>(
+    binding: Option<&str>,
+    dark_panels: &[String],
+    mut lit: impl Iterator<Item = &'a str>,
+) -> bool {
+    match binding {
+        Some(output) => dark_panels.iter().any(|panel| panel == output),
+        None => !dark_panels.is_empty() && !lit.any(is_internal_panel),
+    }
 }
 
 pub(super) fn touch_output_for_device<'a>(
@@ -210,6 +299,36 @@ fn project_touch_position(
         (top + y * f64::from(bounds.size.h))
             .clamp(top, (top + f64::from(bounds.size.h)).next_down()),
     ))
+}
+
+#[cfg(test)]
+mod dark_panel_touch_tests {
+    use super::touch_on_dark_panel;
+
+    fn dark(binding: Option<&str>, dark_panels: &[&str], lit: &[&str]) -> bool {
+        let dark_panels = dark_panels
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        touch_on_dark_panel(binding, &dark_panels, lit.iter().copied())
+    }
+
+    #[test]
+    fn an_unbound_touchscreen_is_dark_while_no_built_in_panel_is_lit() {
+        assert!(dark(None, &["DSI-1"], &["DP-1"]));
+        assert!(!dark(None, &[], &["DP-1"]));
+        assert!(!dark(None, &[], &["DSI-1", "DP-1"]));
+        // A second panel still lit keeps the unbound touchscreen working.
+        assert!(!dark(None, &["DSI-1"], &["DSI-2", "DP-1"]));
+    }
+
+    #[test]
+    fn a_binding_names_the_panel_a_touchscreen_belongs_to() {
+        assert!(dark(Some("DSI-1"), &["DSI-1"], &["DSI-2"]));
+        assert!(!dark(Some("DSI-2"), &["DSI-1"], &["DSI-2"]));
+        // A touch monitor bound to its own output is never a panel's.
+        assert!(!dark(Some("DP-1"), &["DSI-1"], &["DP-1"]));
+    }
 }
 
 #[cfg(test)]
@@ -697,6 +816,18 @@ pub(crate) fn dispatch_shell_keyboard(
             cycle_keyboard_layout(state, true);
             true
         }
+        super::super::wire::KeyboardCommand::Copy => {
+            super::clipboard_io::copy_focused_selection(state)
+        }
+        super::super::wire::KeyboardCommand::Cut => {
+            super::clipboard_io::cut_focused_selection(state)
+        }
+        super::super::wire::KeyboardCommand::Paste => {
+            super::clipboard_io::paste_into_focused_client(state)
+        }
+        super::super::wire::KeyboardCommand::SelectAll => {
+            super::clipboard_io::select_all_focused_client(state)
+        }
         super::super::wire::KeyboardCommand::Text(text) => {
             let super_held = state.native_escape_shortcut.super_held();
             if !super_held && fcitx::takes_keys(state) {
@@ -823,6 +954,7 @@ fn inject_shell_text_strokes(
 pub(super) struct ClientInputRoute {
     window: Option<smithay::desktop::Window>,
     pub(super) layer_root: Option<WlSurface>,
+    pub(super) widget_id: Option<u64>,
     pub(super) surface: WlSurface,
     region: InputWindowRegion,
     layout_index: usize,
@@ -1425,6 +1557,9 @@ impl WaylandFrontend {
                     self.layer_root_surface(&route.surface)
                         .is_some_and(|(current, _)| current == *expected)
                 })
+                || route.widget_id.is_some_and(|expected| {
+                    self.widgets.widget_id_for_surface(&route.surface) == Some(expected)
+                })
                 || self.input_method.owns_popup_surface(&route.surface))
     }
 
@@ -1504,6 +1639,7 @@ impl WaylandFrontend {
                     ClientInputRoute {
                         window: None,
                         layer_root: None,
+                        widget_id: None,
                         surface,
                         region: *region,
                         layout_index,
@@ -1521,6 +1657,27 @@ impl WaylandFrontend {
                 let route = ClientInputRoute {
                     window: None,
                     layer_root: Some(layer_root),
+                    widget_id: None,
+                    surface,
+                    region: *region,
+                    layout_index,
+                    scene_origin: self.atlas_origin,
+                    fast_rect_hit,
+                };
+                let Some(focus) = route.focus_at_if_hit(position) else {
+                    continue;
+                };
+                resolved = Some((route, Some(focus)));
+                break;
+            }
+            if let Some(widget_id) = self.widgets.widget_id_for_surface(&surface) {
+                if widget_id != region.window_id {
+                    continue;
+                }
+                let route = ClientInputRoute {
+                    window: None,
+                    layer_root: None,
+                    widget_id: Some(widget_id),
                     surface,
                     region: *region,
                     layout_index,
@@ -1545,6 +1702,7 @@ impl WaylandFrontend {
             let route = ClientInputRoute {
                 window: Some(window),
                 layer_root: None,
+                widget_id: None,
                 surface,
                 region: *region,
                 layout_index,
@@ -1682,6 +1840,7 @@ impl WaylandFrontend {
                 resolved = Some(ClientInputRoute {
                     window: None,
                     layer_root: None,
+                    widget_id: None,
                     surface,
                     region: *region,
                     layout_index,
@@ -1697,6 +1856,27 @@ impl WaylandFrontend {
                 let route = ClientInputRoute {
                     window: None,
                     layer_root: Some(layer_root),
+                    widget_id: None,
+                    surface,
+                    region: *region,
+                    layout_index,
+                    scene_origin: self.atlas_origin,
+                    fast_rect_hit,
+                };
+                if route.focus_at_if_hit(position).is_none() {
+                    continue;
+                }
+                resolved = Some(route);
+                break;
+            }
+            if let Some(widget_id) = self.widgets.widget_id_for_surface(&surface) {
+                if widget_id != region.window_id {
+                    continue;
+                }
+                let route = ClientInputRoute {
+                    window: None,
+                    layer_root: None,
+                    widget_id: Some(widget_id),
                     surface,
                     region: *region,
                     layout_index,
@@ -1721,6 +1901,7 @@ impl WaylandFrontend {
             let route = ClientInputRoute {
                 window: Some(window),
                 layer_root: None,
+                widget_id: None,
                 surface,
                 region: *region,
                 layout_index,
@@ -2245,6 +2426,25 @@ fn update_mouse_wheel_layout_scroll(state: &mut RuntimeState, vertical_delta: f6
     changed
 }
 
+/// Scrolls the scrolling layout as the wheel's direction and speed settings
+/// say. False where there is nothing to scroll.
+fn scroll_layout_by_wheel_steps(state: &mut RuntimeState, up: bool, steps: f64) -> bool {
+    let scrolls = state.wayland.as_ref().is_some_and(|frontend| {
+        frontend.can_scroll_layout_horizontally()
+            && !frontend
+                .input_layout
+                .as_ref()
+                .is_some_and(InputLayoutSnapshot::exclusive_shell)
+    });
+    if !scrolls {
+        return false;
+    }
+    let delta = steps * WHEEL_ANGLE_PER_STEP;
+    update_mouse_wheel_layout_scroll(state, if up { -delta } else { delta });
+    finish_horizontal_layout_scroll(state, false, None);
+    true
+}
+
 fn finish_horizontal_layout_scroll(
     state: &mut RuntimeState,
     cancelled: bool,
@@ -2466,13 +2666,16 @@ fn process_input_event(
                 .as_ref()
                 .map(|frontend| {
                     let output = touch_output_for_device(frontend, &device);
-                    let powered = output.is_none_or(|output| {
-                        state
-                            .output_power_requests
-                            .get(&output.id)
-                            .copied()
-                            .unwrap_or(output.powered)
-                    });
+                    // A dark panel's touchscreen is off with it, as a sleeping
+                    // panel's is, while another output stays lit.
+                    let powered = !touchscreen_on_dark_panel(frontend, &device)
+                        && output.is_none_or(|output| {
+                            state
+                                .output_power_requests
+                                .get(&output.id)
+                                .copied()
+                                .unwrap_or(output.powered)
+                        });
                     let mapping = output
                         .map(|output| (output.logical_geometry, output.transform))
                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));
@@ -2686,6 +2889,7 @@ fn reset_input_devices(state: &mut RuntimeState, reset: InputDeviceReset) {
     if reset.touch {
         {
             frontend.flutter_touch_slots.clear();
+            frontend.flutter_observed_touch_slots.clear();
             frontend.client_touch_routes.clear();
             frontend.edge_swipe_candidates.clear();
             frontend.client_touch_frame_pending = false;
@@ -3087,7 +3291,21 @@ fn intercept_native_escape(
     if let ShortcutDisposition::RequestVtSwitch(vt) = &disposition {
         return execute_shortcut_disposition(state, ShortcutDisposition::RequestVtSwitch(*vt));
     }
-    if state.secure_session_locked() {
+    // A shortcut recording takes every other key but the emergency exit,
+    // and the releases of the keys it took. Locking cancels it.
+    let locked = state.secure_session_locked();
+    if disposition != ShortcutDisposition::RequestShutdown
+        && let Some(frontend) = state.wayland.as_mut()
+        && frontend.shortcut_recording.take_key(
+            &state.native_escape_shortcut,
+            evdev_keycode,
+            key_state == KeyState::Pressed,
+            locked,
+        )
+    {
+        return true;
+    }
+    if locked {
         if adjust_locked_call(state, &disposition) {
             if key_state == KeyState::Pressed {
                 start_system_control_repeat(state, xkb_keycode);
@@ -3142,6 +3360,42 @@ fn intercept_native_escape(
     handled
 }
 
+/// A mouse button, or a step of the wheel, that a shortcut may name. True
+/// when it goes nowhere else. Unlike a key, it does nothing in a locked
+/// session.
+fn intercept_pointer_shortcut(state: &mut RuntimeState, code: u32, pressed: bool) -> bool {
+    let locked = state.secure_session_locked();
+    if locked && pressed {
+        return false;
+    }
+    let disposition = state.native_escape_shortcut.observe(code, pressed);
+    if disposition != ShortcutDisposition::RequestShutdown
+        && let Some(frontend) = state.wayland.as_mut()
+        && frontend.shortcut_recording.take_key(
+            &state.native_escape_shortcut,
+            code,
+            pressed,
+            locked,
+        )
+    {
+        return true;
+    }
+    if locked {
+        return disposition != ShortcutDisposition::Forward;
+    }
+    let inhibited = pressed
+        && !disposition.survives_shortcuts_inhibit()
+        && state
+            .wayland
+            .as_ref()
+            .is_some_and(|frontend| frontend.shortcuts_inhibit.active());
+    let handled = !inhibited && execute_shortcut_disposition(state, disposition);
+    if pressed && !handled {
+        state.native_escape_shortcut.pass_through_key(code);
+    }
+    handled
+}
+
 pub(super) fn execute_shortcut_disposition(
     state: &mut RuntimeState,
     disposition: ShortcutDisposition,
@@ -3157,6 +3411,9 @@ fn execute_shortcut_disposition_at(
     match disposition {
         ShortcutDisposition::Forward => false,
         ShortcutDisposition::Consume => true,
+        ShortcutDisposition::RequestScrollLayout { up } => {
+            scroll_layout_by_wheel_steps(state, up, 1.0)
+        }
         ShortcutDisposition::RequestVtSwitch(vt) => {
             let result = if let Some(frontend) = state.wayland.as_mut() {
                 frontend

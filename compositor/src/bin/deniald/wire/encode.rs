@@ -166,20 +166,53 @@ impl WireBridge {
     /// Updates the authoritative snapshot and returns the displaced storage.
     /// The compositor scene builder uses that vector as its next scratch
     /// generation, keeping application-frame-rate metadata off the allocator.
+    #[cfg(test)]
     pub fn update_windows(
         &mut self,
         revision: u64,
-        mut windows: Vec<WindowDescription>,
+        windows: Vec<WindowDescription>,
         restored_window_ids: &BTreeSet<u64>,
     ) -> Result<(Option<&[u8]>, Vec<WindowDescription>), WireError> {
+        let (encoded, displaced_windows, _) =
+            self.update_windows_and_widgets(revision, windows, Vec::new(), restored_window_ids)?;
+        Ok((encoded, displaced_windows))
+    }
+
+    pub fn update_windows_and_widgets(
+        &mut self,
+        revision: u64,
+        windows: Vec<WindowDescription>,
+        widgets: Vec<WidgetDescription>,
+        restored_window_ids: &BTreeSet<u64>,
+    ) -> Result<(Option<&[u8]>, Vec<WindowDescription>, Vec<WidgetDescription>), WireError> {
+        self.update_windows_widgets_and_dividers(
+            revision,
+            windows,
+            widgets,
+            Vec::new(),
+            restored_window_ids,
+        )
+    }
+
+    pub fn update_windows_widgets_and_dividers(
+        &mut self,
+        revision: u64,
+        mut windows: Vec<WindowDescription>,
+        mut widgets: Vec<WidgetDescription>,
+        mut split_dividers: Vec<SplitDividerDescription>,
+        restored_window_ids: &BTreeSet<u64>,
+    ) -> Result<(Option<&[u8]>, Vec<WindowDescription>, Vec<WidgetDescription>), WireError> {
         // SceneSyncState guarantees that any serialized window-metadata
         // change advances this revision. Repeated work for an already
         // accepted revision is therefore an O(1) check instead of a deep
         // comparison of owned strings and nested surface vectors.
         if self.windows_revision == Some(revision) {
-            return Ok((None, windows));
+            return Ok((None, windows, widgets));
         }
         self.drop_invalid_and_validate_windows(&mut windows)?;
+        validate_widgets(&widgets)?;
+        let widgets_changed = self.widgets != widgets;
+        let split_dividers_changed = self.split_dividers != split_dividers;
         self.restored_window_ids_scratch.clear();
         if !restored_window_ids.is_empty() {
             for window in windows
@@ -226,9 +259,13 @@ impl WireBridge {
                         self.changed_window_indices_scratch.push(index);
                     }
                 }
-                if self.changed_window_indices_scratch.is_empty() && !restored_differs {
+                if self.changed_window_indices_scratch.is_empty()
+                    && !restored_differs
+                    && !widgets_changed
+                    && !split_dividers_changed
+                {
                     self.windows_revision = Some(revision);
-                    return Ok((None, windows));
+                    return Ok((None, windows, widgets));
                 }
             } else {
                 self.previous_window_index_scratch.clear();
@@ -255,13 +292,17 @@ impl WireBridge {
             if self.windows_revision.is_some()
                 && self.windows == windows
                 && self.restored_window_ids == self.restored_window_ids_scratch
+                && !widgets_changed
+                && !split_dividers_changed
             {
                 self.windows_revision = Some(revision);
-                return Ok((None, windows));
+                return Ok((None, windows, widgets));
             }
             self.changed_window_indices_scratch.extend(0..windows.len());
         }
         std::mem::swap(&mut self.windows, &mut windows);
+        std::mem::swap(&mut self.widgets, &mut widgets);
+        std::mem::swap(&mut self.split_dividers, &mut split_dividers);
         self.windows_revision = Some(revision);
         std::mem::swap(
             &mut self.restored_window_ids,
@@ -277,6 +318,9 @@ impl WireBridge {
         } else {
             None
         };
+        let widgets_payload = (!delta || widgets_changed).then_some(self.widgets.as_slice());
+        let split_dividers_payload =
+            (!delta || split_dividers_changed).then_some(self.split_dividers.as_slice());
         encode_windows_update(
             &mut self.outbound_builder,
             sequence,
@@ -285,10 +329,97 @@ impl WireBridge {
                 .map(|&index| &self.windows[index]),
             &self.restored_window_ids,
             order,
+            widgets_payload,
+            split_dividers_payload,
             &mut self.snapshot_windows_scratch,
             &mut self.snapshot_surface_layers_scratch,
         )?;
-        Ok((Some(self.outbound_builder.finished_data()), windows))
+        Ok((Some(self.outbound_builder.finished_data()), windows, widgets))
+    }
+
+    pub fn encode_widget_event(&mut self, event: &WidgetEvent) -> Result<&[u8], WireError> {
+        let (kind, provider_id, generation, serial, widget_kind) = match event {
+            WidgetEvent::SourceConnected { provider_id } => (
+                fb::WidgetEventKind::SourceConnected,
+                provider_id.as_str(),
+                0,
+                0,
+                None,
+            ),
+            WidgetEvent::SourceDisconnected { provider_id } => (
+                fb::WidgetEventKind::SourceDisconnected,
+                provider_id.as_str(),
+                0,
+                0,
+                None,
+            ),
+            WidgetEvent::CatalogChanged {
+                provider_id,
+                generation,
+            } => (
+                fb::WidgetEventKind::CatalogChanged,
+                provider_id.as_str(),
+                *generation,
+                0,
+                None,
+            ),
+            WidgetEvent::PreviewReady {
+                provider_id,
+                serial,
+                widget_kind,
+            } => (
+                fb::WidgetEventKind::PreviewReady,
+                provider_id.as_str(),
+                0,
+                *serial,
+                Some(widget_kind.as_str()),
+            ),
+            WidgetEvent::PreviewFailed {
+                provider_id,
+                serial,
+                widget_kind,
+            } => (
+                fb::WidgetEventKind::PreviewFailed,
+                provider_id.as_str(),
+                0,
+                *serial,
+                Some(widget_kind.as_str()),
+            ),
+        };
+        if provider_id.is_empty()
+            || provider_id.len() > MAX_WIDGET_ID_BYTES
+            || widget_kind.is_some_and(|kind| kind.is_empty() || kind.len() > MAX_WIDGET_KIND_BYTES)
+        {
+            return Err(WireError::String);
+        }
+        let sequence = self.take_sequence();
+        self.outbound_builder.reset();
+        let builder = &mut self.outbound_builder;
+        let provider_id = builder.create_string(provider_id);
+        let widget_kind = widget_kind.map(|kind| builder.create_string(kind));
+        let payload = fb::WidgetEvent::create(
+            builder,
+            &fb::WidgetEventArgs {
+                kind,
+                provider_id: Some(provider_id),
+                generation,
+                serial,
+                widget_kind,
+            },
+        );
+        let envelope = fb::Envelope::create(
+            builder,
+            &fb::EnvelopeArgs {
+                protocol_version: PROTOCOL_VERSION,
+                sequence,
+                request_id: 0,
+                payload_type: fb::Payload::WidgetEvent,
+                payload: Some(payload.as_union_value()),
+            },
+        );
+        fb::finish_envelope_buffer(builder, envelope);
+        validate_finished_message(builder)?;
+        Ok(builder.finished_data())
     }
     pub fn encode_window_action(
         &mut self,
@@ -811,11 +942,56 @@ impl WireBridge {
     }
 }
 
+fn validate_widgets(widgets: &[WidgetDescription]) -> Result<(), WireError> {
+    if widgets.len() > MAX_WIDGETS {
+        return Err(WireError::Count);
+    }
+    let mut widget_ids = HashSet::with_capacity(widgets.len());
+    for widget in widgets {
+        if widget.widget_id == 0 || !widget_ids.insert(widget.widget_id) {
+            return Err(WireError::Identity);
+        }
+        if widget.instance_id.is_empty()
+            || widget.instance_id.len() > MAX_WIDGET_ID_BYTES
+            || widget.provider_id.is_empty()
+            || widget.provider_id.len() > MAX_WIDGET_ID_BYTES
+            || widget.kind.is_empty()
+            || widget.kind.len() > MAX_WIDGET_KIND_BYTES
+            || widget
+                .snapshot_path
+                .as_ref()
+                .is_some_and(|path| path.len() > MAX_STRING_BYTES)
+        {
+            return Err(WireError::String);
+        }
+        if widget.scale_120 == 0
+            || widget.transform > 7
+            || widget.gesture_regions.len() > MAX_WIDGET_GESTURE_REGIONS
+            || ![
+                widget.surface_width,
+                widget.surface_height,
+                widget.texture_source_x,
+                widget.texture_source_y,
+                widget.texture_source_width,
+                widget.texture_source_height,
+            ]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(WireError::Payload);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_window_snapshot<'a, 'b>(
     builder: &mut FlatBufferBuilder<'a>,
     descriptions: impl ExactSizeIterator<Item = &'b WindowDescription>,
     restored_window_ids: &[u64],
     window_order: Option<&[u64]>,
+    widgets: Option<&[WidgetDescription]>,
+    split_dividers: Option<&[SplitDividerDescription]>,
     windows_scratch: &mut Vec<WIPOffset<fb::Window<'a>>>,
     surface_layers_scratch: &mut Vec<WIPOffset<fb::SurfaceLayer<'a>>>,
 ) -> WIPOffset<fb::WindowSnapshot<'a>> {
@@ -927,6 +1103,7 @@ fn create_window_snapshot<'a, 'b>(
                 keyboard_inset: description.keyboard_inset,
                 client_title_bar: description.client_title_bar,
                 wants_attention: description.wants_attention,
+                split_group_id: description.split_group_id,
                 ..Default::default()
             },
         ));
@@ -934,6 +1111,130 @@ fn create_window_snapshot<'a, 'b>(
     let windows = builder.create_vector(windows_scratch.as_slice());
     let restored_window_ids = builder.create_vector(restored_window_ids);
     let order = window_order.map(|order| builder.create_vector(order));
+    let widgets_included = widgets.is_some();
+    let widgets_vec = widgets.map(|items| {
+        let mut encoded_widgets = Vec::with_capacity(items.len());
+        for widget in items {
+            surface_layers_scratch.clear();
+            surface_layers_scratch.reserve(widget.surfaces.len());
+            for surface in &widget.surfaces {
+                let window_geometry = wire_window_geometry(surface);
+                surface_layers_scratch.push(fb::SurfaceLayer::create(
+                    builder,
+                    &fb::SurfaceLayerArgs {
+                        surface_id: surface.surface_id,
+                        parent_surface_id: surface.parent_surface_id,
+                        popup_root_surface_id: surface.popup_root_surface_id,
+                        role: surface.role.wire(),
+                        texture_id: surface.texture_id,
+                        width: surface.width,
+                        height: surface.height,
+                        surface_x: surface.surface_x,
+                        surface_y: surface.surface_y,
+                        surface_width: surface.surface_width,
+                        surface_height: surface.surface_height,
+                        texture_source_x: surface.texture_source_x,
+                        texture_source_y: surface.texture_source_y,
+                        texture_source_width: surface.texture_source_width,
+                        texture_source_height: surface.texture_source_height,
+                        transform: surface.transform,
+                        scale_120: surface.scale_120,
+                        composition_order: surface.composition_order,
+                        opacity: surface.opacity,
+                        opaque: surface.opaque,
+                        window_geometry: window_geometry.as_ref(),
+                    },
+                ));
+            }
+            let surfaces = builder.create_vector(surface_layers_scratch.as_slice());
+            let mut regions_scratch = Vec::with_capacity(widget.gesture_regions.len());
+            for region in &widget.gesture_regions {
+                let rect = fb::WireRect::new(
+                    region.rect.x,
+                    region.rect.y,
+                    region.rect.width,
+                    region.rect.height,
+                );
+                regions_scratch.push(fb::WidgetGestureRegion::create(
+                    builder,
+                    &fb::WidgetGestureRegionArgs {
+                        axis: region.axis.wire(),
+                        rect: Some(&rect),
+                    },
+                ));
+            }
+            let gesture_regions = builder.create_vector(regions_scratch.as_slice());
+            let instance_id = builder.create_string(&widget.instance_id);
+            let provider_id = builder.create_string(&widget.provider_id);
+            let kind = builder.create_string(&widget.kind);
+            let snapshot_path = widget
+                .snapshot_path
+                .as_deref()
+                .map(|path| builder.create_string(path));
+            encoded_widgets.push(fb::WidgetDescription::create(
+                builder,
+                &fb::WidgetDescriptionArgs {
+                    widget_id: widget.widget_id,
+                    instance_id: Some(instance_id),
+                    provider_id: Some(provider_id),
+                    kind: Some(kind),
+                    surface_id: widget.surface_id,
+                    texture_id: widget.texture_id,
+                    width: widget.width,
+                    height: widget.height,
+                    surface_width: widget.surface_width,
+                    surface_height: widget.surface_height,
+                    texture_source_x: widget.texture_source_x,
+                    texture_source_y: widget.texture_source_y,
+                    texture_source_width: widget.texture_source_width,
+                    texture_source_height: widget.texture_source_height,
+                    transform: widget.transform,
+                    scale_120: widget.scale_120,
+                    surfaces: Some(surfaces),
+                    status: widget.status.wire(),
+                    status_flags: widget.status_flags,
+                    live_surface: widget.live_surface,
+                    source_connected: widget.source_connected,
+                    gesture_regions: Some(gesture_regions),
+                    snapshot_path,
+                    snapshot_generation: widget.snapshot_generation,
+                },
+            ));
+        }
+        builder.create_vector(encoded_widgets.as_slice())
+    });
+    let split_dividers_included = split_dividers.is_some();
+    let split_dividers_vec = split_dividers.map(|items| {
+        let mut encoded_dividers = Vec::with_capacity(items.len());
+        for divider in items {
+            let rect = fb::WireRect::new(
+                divider.rect.x,
+                divider.rect.y,
+                divider.rect.width,
+                divider.rect.height,
+            );
+            let bounds = fb::WireRect::new(
+                divider.bounds.x,
+                divider.bounds.y,
+                divider.bounds.width,
+                divider.bounds.height,
+            );
+            encoded_dividers.push(fb::SplitDivider::create(
+                builder,
+                &fb::SplitDividerArgs {
+                    group_id: divider.group_id,
+                    path: divider.path,
+                    axis: divider.axis,
+                    ratio: divider.ratio,
+                    rect: Some(&rect),
+                    bounds: Some(&bounds),
+                    first_window_id: divider.first_window_id,
+                    second_window_id: divider.second_window_id,
+                },
+            ));
+        }
+        builder.create_vector(encoded_dividers.as_slice())
+    });
     fb::WindowSnapshot::create(
         builder,
         &fb::WindowSnapshotArgs {
@@ -941,6 +1242,10 @@ fn create_window_snapshot<'a, 'b>(
             restored_window_ids: Some(restored_window_ids),
             delta: window_order.is_some(),
             window_order: order,
+            widgets: widgets_vec,
+            widgets_included,
+            split_dividers: split_dividers_vec,
+            split_dividers_included,
         },
     )
 }
@@ -950,6 +1255,8 @@ pub(super) fn encode_windows_response(
     sequence: u64,
     request_id: u64,
     descriptions: &[WindowDescription],
+    widgets: &[WidgetDescription],
+    split_dividers: &[SplitDividerDescription],
     restored_window_ids: &[u64],
 ) -> Result<(), WireError> {
     let mut windows_scratch = Vec::new();
@@ -959,6 +1266,8 @@ pub(super) fn encode_windows_response(
         descriptions.iter(),
         restored_window_ids,
         None,
+        Some(widgets),
+        Some(split_dividers),
         &mut windows_scratch,
         &mut surface_layers_scratch,
     );
@@ -974,12 +1283,15 @@ pub(super) fn encode_windows_response(
     finish_response(builder, sequence, request_id, response)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_windows_update<'a, 'b>(
     builder: &mut FlatBufferBuilder<'a>,
     sequence: u64,
     descriptions: impl ExactSizeIterator<Item = &'b WindowDescription>,
     restored_window_ids: &[u64],
     window_order: Option<&[u64]>,
+    widgets: Option<&[WidgetDescription]>,
+    split_dividers: Option<&[SplitDividerDescription]>,
     windows_scratch: &mut Vec<WIPOffset<fb::Window<'a>>>,
     surface_layers_scratch: &mut Vec<WIPOffset<fb::SurfaceLayer<'a>>>,
 ) -> Result<(), WireError> {
@@ -988,6 +1300,8 @@ fn encode_windows_update<'a, 'b>(
         descriptions,
         restored_window_ids,
         window_order,
+        widgets,
+        split_dividers,
         windows_scratch,
         surface_layers_scratch,
     );
@@ -1327,7 +1641,15 @@ fn encode_text_input_state(
         ref text_before_cursor,
         text_before_cursor_at_start,
         enter_action,
+        selection_serial,
+        selection_editable,
+        selection_rect,
     } = *state;
+    let (has_selection_rect, selection_x, selection_y, selection_width, selection_height) =
+        match selection_rect {
+            Some([x, y, width, height]) => (true, x, y, width, height),
+            None => (false, 0, 0, 0, 0),
+        };
     let enter_action = match enter_action {
         crate::wayland_frontend::TextInputEnterAction::Default => {
             fb::TextInputEnterAction::Default
@@ -1360,6 +1682,13 @@ fn encode_text_input_state(
             text_before_cursor,
             text_before_cursor_at_start,
             enter_action,
+            selection_serial,
+            selection_editable,
+            has_selection_rect,
+            selection_x,
+            selection_y,
+            selection_width,
+            selection_height,
         },
     );
     let envelope = fb::Envelope::create(
@@ -1725,6 +2054,8 @@ fn shortcut_action_to_wire(action: ShortcutAction) -> fb::ShortcutActionKind {
         ShortcutAction::MoveToWorkspace7 => fb::ShortcutActionKind::MoveToWorkspace7,
         ShortcutAction::MoveToWorkspace8 => fb::ShortcutActionKind::MoveToWorkspace8,
         ShortcutAction::MoveToWorkspace9 => fb::ShortcutActionKind::MoveToWorkspace9,
+        ShortcutAction::ScrollLayoutUp => fb::ShortcutActionKind::ScrollLayoutUp,
+        ShortcutAction::ScrollLayoutDown => fb::ShortcutActionKind::ScrollLayoutDown,
     }
 }
 
@@ -1732,6 +2063,7 @@ fn shortcut_input_kind_to_wire(kind: ShortcutInputKind) -> fb::ShortcutInputKind
     match kind {
         ShortcutInputKind::Key => fb::ShortcutInputKind::Key,
         ShortcutInputKind::Gesture => fb::ShortcutInputKind::Gesture,
+        ShortcutInputKind::Pointer => fb::ShortcutInputKind::Pointer,
     }
 }
 
@@ -1746,6 +2078,7 @@ fn shortcut_input_category_to_wire(category: ShortcutInputCategory) -> fb::Short
         ShortcutInputCategory::Hardware => fb::ShortcutInputCategory::Hardware,
         ShortcutInputCategory::Special => fb::ShortcutInputCategory::Special,
         ShortcutInputCategory::Gesture => fb::ShortcutInputCategory::Gesture,
+        ShortcutInputCategory::Pointer => fb::ShortcutInputCategory::Pointer,
     }
 }
 

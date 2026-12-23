@@ -337,7 +337,10 @@ impl WaylandFrontend {
                     }
                 }
                 if metadata_only {
-                    replacements.insert(removed_id, (removed.powered, layers));
+                    replacements.insert(
+                        removed_id,
+                        (removed.powered, removed.client_powered, layers),
+                    );
                 }
             }
             removed.output.leave_all();
@@ -387,16 +390,17 @@ impl WaylandFrontend {
             let global = output.create_global::<RuntimeState>(&self.display_handle);
             self.space
                 .map_output(&output, (spec.position.x, spec.position.y));
-            let powered = if let Some((powered, layers)) = replacements.remove(&spec.id) {
-                // Smithay's physical properties are immutable. Rebind the
-                // global, but don't treat new metadata as a physical unplug.
-                for layer in layers {
-                    layer_map_for_output(&output).map_layer(&layer)?;
-                }
-                powered
-            } else {
-                true
-            };
+            let (powered, client_powered) =
+                if let Some((powered, client_powered, layers)) = replacements.remove(&spec.id) {
+                    // Smithay's physical properties are immutable. Rebind the
+                    // global, but don't treat new metadata as a physical unplug.
+                    for layer in layers {
+                        layer_map_for_output(&output).map_layer(&layer)?;
+                    }
+                    (powered, client_powered)
+                } else {
+                    (true, true)
+                };
             info!(output = spec.name, "added Wayland output");
             self.outputs.push(WaylandOutput {
                 id: spec.id,
@@ -408,6 +412,7 @@ impl WaylandFrontend {
                 capture_source,
                 capture_size,
                 powered,
+                client_powered,
             });
         }
         self.outputs.sort_by_key(|entry| entry.id);
@@ -415,6 +420,7 @@ impl WaylandFrontend {
             layer_map_for_output(&output.output).arrange();
         }
         self.refresh_color_outputs();
+        self.refresh_widget_outputs();
         self.reconcile_workspace_outputs();
 
         let new_output_geometries = self
@@ -443,6 +449,20 @@ impl WaylandFrontend {
                 self.ensure_window_record_for_surface(&surface_id)
                     .expect("managed window has no stable id")
                     .restore_geometry = Some(restore);
+            }
+            // The desktop place a phone window returns to when the shell
+            // leaves the mobile presentation moves with the outputs too: when
+            // the phone's panel goes dark beside a monitor, it lies on the
+            // monitor.
+            if let Some((intent, _)) = self
+                .window_record_for_surface_mut(&surface_id)
+                .and_then(|record| record.mobile_restore.as_mut())
+            {
+                intent.target = migrate_window_geometry(
+                    intent.target,
+                    &old_output_geometries,
+                    &new_output_geometries,
+                );
             }
 
             let target = if record.fullscreen || record.maximized {

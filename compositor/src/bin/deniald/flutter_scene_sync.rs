@@ -130,7 +130,7 @@ pub(super) fn synchronize_flutter_scene(
             .map(wayland_frontend::WaylandFrontend::live_toplevel_ids)
             .unwrap_or_default()
     });
-    let (windows, textures) = events
+    let (windows, widgets, split_dividers, textures) = events
         .wayland
         .as_mut()
         .map(|frontend| {
@@ -149,6 +149,8 @@ pub(super) fn synchronize_flutter_scene(
     } = runtime.sync_wayland_scene(
         revision,
         windows,
+        widgets,
+        split_dividers,
         textures,
         events
             .wayland

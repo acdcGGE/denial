@@ -4,17 +4,21 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
 import '../../models/denial_pet.dart';
+import '../../models/denial_split_divider.dart';
+import '../../models/denial_widget.dart';
 import '../../models/denial_window.dart';
 import '../../models/denial_window_event.dart';
 import '../../models/denial_window_place.dart';
 import '../../models/denial_window_snapshot.dart';
 import '../denial_wire.dart' as wire;
 import 'context.dart';
+import 'widgets_client.dart';
 
 final class BridgeWindowsClient {
-  BridgeWindowsClient(this._context);
+  BridgeWindowsClient(this._context, [this._widgets]);
 
   final BridgeContext _context;
+  final BridgeWidgetsClient? _widgets;
   final _snapshots = StreamController<DenialWindowSnapshot>.broadcast(
     sync: true,
   );
@@ -144,6 +148,46 @@ final class BridgeWindowsClient {
         windowId: window.windowId,
       ),
     );
+  }
+
+  /// Joins [window] into a mobile split group with [target].
+  void joinSplitGroup(
+    DenialWindow window,
+    DenialWindow target, {
+    DenialSplitDirection? direction,
+  }) {
+    if (_context.codec.encodeJoinSplitGroup(
+          windowId: window.windowId,
+          targetWindowId: target.windowId,
+          direction: direction,
+        )
+        case final bytes?) {
+      _context.sendWire(bytes);
+    }
+  }
+
+  /// Removes [window] from its mobile split group.
+  void leaveSplitGroup(DenialWindow window) {
+    if (_context.codec.encodeLeaveSplitGroup(window.windowId)
+        case final bytes?) {
+      _context.sendWire(bytes);
+    }
+  }
+
+  /// Sets the ratio of a mobile split divider identified by [groupId] and [path].
+  void resizeSplitDivider({
+    required int groupId,
+    required int path,
+    required double ratio,
+  }) {
+    if (_context.codec.encodeResizeSplitDivider(
+          groupId: groupId,
+          path: path,
+          ratio: ratio,
+        )
+        case final bytes?) {
+      _context.sendWire(bytes);
+    }
   }
 
   void switchWorkspace({required int monitorId, required int workspaceId}) {
@@ -479,8 +523,20 @@ final class BridgeWindowsClient {
     if (windows == null) {
       return;
     }
+    final widgets =
+        _context.codec.decodeWidgets(snapshot, sequence: sequence) ??
+        const <DenialWidget>[];
+    final splitDividers =
+        _context.codec.decodeSplitDividers(snapshot, sequence: sequence) ??
+        const <DenialSplitDivider>[];
+    _widgets?.updateSnapshot(widgets);
     final completer = _pendingWindowRequests.remove(requestId);
-    final update = DenialWindowSnapshot(sequence: sequence, windows: windows);
+    final update = DenialWindowSnapshot(
+      sequence: sequence,
+      windows: windows,
+      widgets: widgets,
+      splitDividers: splitDividers,
+    );
     if (completer != null && !completer.isCompleted) {
       completer.complete(update);
     } else if (requestId == 0) {

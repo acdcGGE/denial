@@ -1332,6 +1332,17 @@ impl CompositorHandler for RuntimeState {
                     self_has_frame_callbacks,
                 )
             });
+        // A frameless-asking X11 window's frame follows whether it draws
+        // with alpha.
+        #[cfg(feature = "xwayland")]
+        if root_committed
+            && let Some(Some(buffer)) = buffer_update.as_ref()
+            && let Some(window) = window.as_ref()
+            && let Some(x11) = window.x11_surface()
+            && super::managed_window::note_x11_buffer_alpha(x11, buffer)
+        {
+            self.frontend_mut().reconcile_window_layout(window);
+        }
         let has_damage = commit_metadata.has_damage;
         let mut has_frame_callbacks =
             !synchronized && (commit_metadata.has_frame_callbacks || self_has_frame_callbacks);
@@ -1362,6 +1373,10 @@ impl CompositorHandler for RuntimeState {
             )
         };
         if buffer_removed {
+            self.frontend_mut().snapshot_widget_surface_if_needed(
+                surface,
+                super::widget::SnapshotCaptureMode::RetainAndPersist,
+            );
             super::input::cancel_touch_for_surface(self, surface);
         }
         if let Some(buffer) = buffer_update {
@@ -1506,7 +1521,11 @@ impl CompositorHandler for RuntimeState {
                 }
             }
             if let Some(ref window) = window {
-                let previous_content_geometry = window.geometry();
+                let previous_content_geometry = if root_committed {
+                    super::app_scale::effective_window_geometry(&tree_root, window)
+                } else {
+                    window.geometry()
+                };
                 let previous_target_geometry = frontend.window_geometry_target(window);
                 // app_id, parent, constraints and explicit state requests are
                 // final for the XDG initial commit. Resolve placement here,
@@ -1533,6 +1552,9 @@ impl CompositorHandler for RuntimeState {
                     restored_window_state = Some((window.clone(), restored, target));
                 }
                 window.on_commit();
+                if root_committed {
+                    super::app_scale::snap_implicit_geometry(&tree_root, window.bbox());
+                }
                 if root_committed
                     && !buffer_removed
                     && let Some(managed) = ManagedWindow::new(window)
@@ -1545,6 +1567,9 @@ impl CompositorHandler for RuntimeState {
                     && frontend.recorded_exact_window_geometry(window).is_none()
                 {
                     frontend.configure_mobile_window(window);
+                }
+                if root_committed && frontend.mobile_shell {
+                    frontend.fit_enlarged_app(window);
                 }
                 frontend.reconcile_committed_window_geometry(window);
                 if root_committed {
@@ -1591,16 +1616,30 @@ impl CompositorHandler for RuntimeState {
                 }
             }
         }
-        let (owning_layer, input_method_popup) = if owning_toplevel.is_some() {
-            (None, None)
+        let (owning_layer, input_method_popup, owning_widget) = if owning_toplevel.is_some() {
+            (None, None, None)
         } else {
             let owning_layer = frontend.layer_root_for_candidate(&toplevel_candidate);
             let input_method_popup = owning_layer
                 .is_none()
                 .then(|| frontend.input_method.popup_root_surface(surface))
                 .flatten();
-            (owning_layer, input_method_popup)
+            let owning_widget = (owning_layer.is_none() && input_method_popup.is_none())
+                .then(|| frontend.widgets.widget_root_for_surface(surface))
+                .flatten();
+            (owning_layer, input_method_popup, owning_widget)
         };
+        let widget_metadata_changed = if owning_widget.is_some() {
+            let has_buffer = frontend.surfaces.has_buffer(&surface.id());
+            frontend
+                .widgets
+                .commit_surface(surface, buffer_attached, has_buffer)
+        } else {
+            false
+        };
+        let owning_widget_configured = owning_widget
+            .as_ref()
+            .is_some_and(|widget_root| frontend.widgets.surface_is_configured(&widget_root.id()));
         if has_frame_callbacks {
             // A client cursor's scheduling contract is independent of
             // whether policy currently lets Flutter display its artwork.
@@ -1622,13 +1661,19 @@ impl CompositorHandler for RuntimeState {
                 frontend
                     .pending_input_method_frame_callbacks
                     .insert(popup_root.id());
+            } else if let Some(widget_root) = owning_widget.as_ref() {
+                frontend
+                    .pending_widget_frame_callback_roots
+                    .insert(widget_root.id());
             } else {
                 let owner = owning_toplevel.as_ref().unwrap_or(&toplevel_candidate);
                 frontend.queue_window_frame_callbacks(owner.id());
             }
         }
-        let has_published_owner =
-            owning_toplevel.is_some() || owning_layer.is_some() || input_method_popup.is_some();
+        let has_published_owner = owning_toplevel.is_some()
+            || owning_layer.is_some()
+            || input_method_popup.is_some()
+            || owning_widget_configured;
         let published_visual_update = published_surface_commits.as_ref().is_some_and(|published| {
             published.metadata_changed || !published.buffer_surface_ids.is_empty()
         });
@@ -1647,6 +1692,11 @@ impl CompositorHandler for RuntimeState {
         } else {
             false
         };
+        if let Some((layer_root, _)) = owning_layer.as_ref()
+            && layer_root == surface
+        {
+            self.settle_layer_keyboard(layer_root);
+        }
         if let Some(opened) = opened_away {
             super::window_rules::settle(self, opened);
         }
@@ -1673,7 +1723,7 @@ impl CompositorHandler for RuntimeState {
                 WindowPlacementChange::Move,
             );
         }
-        if layer_geometry_changed {
+        if layer_geometry_changed || widget_metadata_changed {
             self.scene_sync.mark_dirty();
         }
         if let Some(published) = published_surface_commits {
@@ -1703,6 +1753,10 @@ impl CompositorHandler for RuntimeState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.frontend_mut().snapshot_widget_surface_if_needed(
+            surface,
+            super::widget::SnapshotCaptureMode::RetainAndPersist,
+        );
         super::input::cancel_touch_for_surface(self, surface);
         // A system-backend ObjectId is already invalid by the time this
         // callback runs, so DisplayHandle::get_client(surface.id()) is not a
@@ -1735,10 +1789,13 @@ impl CompositorHandler for RuntimeState {
                 frontend.drag_icon = None;
                 frontend.pending_drag_icon = true;
             }
+            let widget_detached = frontend.detach_widget_surface(surface);
             let tracked_in_scene = frontend.surface_id(surface).is_some_and(|id| {
                 frontend.scene_surface_windows.contains_key(&id)
                     || frontend.scene_layer_surface_roots.contains(&id)
+                    || frontend.scene_surface_widgets.contains(&id)
             }) || orphaned_window.is_some()
+                || widget_detached
                 || frontend.popups.find_popup(surface).is_some()
                 || frontend.layer_root_surface(surface).is_some()
                 || frontend.input_method.owns_popup_surface(surface);
@@ -1893,9 +1950,14 @@ impl SeatHandler for RuntimeState {
         };
         crate::cpu_scheduling::focus_changed(focused_process);
         self.frontend_mut()
+            .shortcut_recording_focus_changed(focused_process);
+        self.frontend_mut()
             .cpu_floor_focus(focused_surface.as_ref(), focused_process);
-        set_data_device_focus(&display_handle, seat, client);
+        set_data_device_focus(&display_handle, seat, client.clone());
+        set_primary_focus(&display_handle, seat, client);
         {
+            super::clipboard_io::cancel_primary_copy(self);
+            self.frontend_mut().primary_selection.clear();
             super::clipboard_io::release_deferred_clipboard_capture(self, focused_surface.as_ref());
         }
     }
@@ -1958,20 +2020,32 @@ impl SelectionHandler for RuntimeState {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
-        }
         let mime_types = source
             .as_ref()
             .map(SelectionSource::mime_types)
             .unwrap_or_default();
-        clipboard_io::observe_selection(self, clipboard_io::CaptureOwner::Wayland, &mime_types);
+        match selection {
+            SelectionTarget::Clipboard => {
+                clipboard_io::observe_selection(
+                    self,
+                    clipboard_io::CaptureOwner::Wayland,
+                    &mime_types,
+                );
+            }
+            SelectionTarget::Primary => {
+                clipboard_io::observe_primary_selection(
+                    self,
+                    clipboard_io::CaptureOwner::Wayland,
+                    &mime_types,
+                );
+            }
+        }
         if let Err(error) = self
             .frontend_mut()
             .xwayland
             .publish_selection(selection, source.map(|_| mime_types))
         {
-            warn!(%error, "could not publish Wayland clipboard to Xwayland");
+            warn!(%error, ?selection, "could not publish Wayland selection to Xwayland");
         }
     }
 
@@ -1986,10 +2060,9 @@ impl SelectionHandler for RuntimeState {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
-        }
-        if let Some(item_id) = user_data.history_item_id() {
+        if selection == SelectionTarget::Clipboard
+            && let Some(item_id) = user_data.history_item_id()
+        {
             clipboard_io::send_retained_selection(self, item_id, &mime_type, fd);
             return;
         }
@@ -1998,7 +2071,7 @@ impl SelectionHandler for RuntimeState {
             .xwayland
             .send_selection(selection, mime_type, fd)
         {
-            warn!(%error, "could not transfer Xwayland clipboard data to Wayland");
+            warn!(%error, ?selection, "could not transfer Xwayland selection data to Wayland");
         }
     }
 }
@@ -2006,6 +2079,12 @@ impl SelectionHandler for RuntimeState {
 impl DataDeviceHandler for RuntimeState {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.frontend_mut().data_device_state
+    }
+}
+
+impl PrimarySelectionHandler for RuntimeState {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.frontend_mut().primary_selection_state
     }
 }
 
@@ -2548,12 +2627,20 @@ impl XdgActivationHandler for RuntimeState {
         // by construction through create_external_token.
         let frontend = self.frontend_mut();
         let interacted = data.serial.is_some_and(|(serial, seat_resource)| {
-            Seat::from_resource(&seat_resource) == Some(frontend.seat.clone())
-                && frontend
-                    .seat
-                    .get_keyboard()
-                    .and_then(|keyboard| keyboard.last_enter())
-                    .is_some_and(|last_enter| serial.is_no_older_than(&last_enter))
+            if Seat::from_resource(&seat_resource) != Some(frontend.seat.clone()) {
+                return false;
+            }
+            let keyboard_recent = frontend
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.last_enter())
+                .is_some_and(|last_enter| serial.is_no_older_than(&last_enter));
+            keyboard_recent
+                || frontend.widgets.accepts_activation_serial(
+                    data.surface.as_ref(),
+                    serial,
+                    XDG_ACTIVATION_TOKEN_LIFETIME,
+                )
         });
         if !interacted {
             data.user_data

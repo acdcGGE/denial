@@ -110,22 +110,62 @@ class ReferenceShellMetrics {
     );
   }
 
-  /// A landscape keyboard has its shortcut keys at its sides.
-  static bool oskShortcutsAtSides(Size viewSize) =>
-      viewSize.width > viewSize.height;
+  /// From here on the keyboard splits in two halves, unless the user keeps
+  /// it whole (`osk.split`): two thumbs holding the view at its sides reach
+  /// about a third of this each, never the middle of one full-width board.
+  /// A function of the width alone, so a wide tablet in portrait splits too,
+  /// and a narrow phone in landscape not.
+  static const double oskSplitWidth = 720.0;
+
+  /// The split keyboard's keys on a phone, at most: four rows of 48 lp with
+  /// their gaps and padding. A phone tall enough for more gives the rest to
+  /// the app.
+  static const double oskSplitKeysMaxHeight = 250.0;
+
+  /// The keyboard is at least this share of the view's shorter side tall.
+  /// The caps above are a phone's: a tablet's keys grow with its screen,
+  /// the same in both orientations.
+  static const double oskShortestSideShare = 0.30;
+
+  /// [split]: the user lets a keyboard wide enough for it split
+  /// (`osk.split`). Without it every keyboard is one board.
+  static bool oskSplit(Size viewSize, {required bool split}) =>
+      split && viewSize.width >= oskSplitWidth;
+
+  /// A landscape keyboard that does not split has its shortcut keys at its
+  /// sides.
+  static bool oskShortcutsAtSides(Size viewSize, {required bool split}) =>
+      viewSize.width > viewSize.height && !oskSplit(viewSize, split: split);
 
   /// [shortcuts]: a portrait keyboard shows its row of shortcut keys.
-  static double edgePanelHeight(Size viewSize, {required bool shortcuts}) {
+  /// [split]: a wide keyboard splits, as in [oskSplit].
+  static double edgePanelHeight(
+    Size viewSize, {
+    required bool shortcuts,
+    required bool split,
+  }) {
     if (viewSize.height <= 0.0) {
       return 0.0;
     }
     // The keys take 30% of the view, 40% of a landscape one; the shortcut
-    // row, the suggestion strip and the handle add to that.
-    final landscape = oskShortcutsAtSides(viewSize);
+    // row, the suggestion strip and the handle add to that. A split
+    // keyboard has its strip and shortcut keys between its halves, so the
+    // strip's height goes to its keys.
+    final landscape = viewSize.width > viewSize.height;
     final share = landscape ? 0.40 : 0.30;
     final keys = (viewSize.height * share).clamp(0.0, edgePanelKeysMaxHeight);
-    final row = shortcuts && !landscape ? oskShortcutRowExtent : 0.0;
-    return (keys + row + oskSuggestionStripHeight + oskHandleHeight)
+    final double body;
+    if (oskSplit(viewSize, split: split)) {
+      body = math.min(keys + oskSuggestionStripHeight, oskSplitKeysMaxHeight);
+    } else {
+      final row = shortcuts && !landscape ? oskShortcutRowExtent : 0.0;
+      body = keys + row + oskSuggestionStripHeight;
+    }
+    return math
+        .max(
+          body + oskHandleHeight,
+          viewSize.shortestSide * oskShortestSideShare,
+        )
         .clamp(0.0, viewSize.height)
         .toDouble();
   }
@@ -134,9 +174,10 @@ class ReferenceShellMetrics {
     Size viewSize,
     double progress, {
     required bool shortcuts,
+    required bool split,
   }) {
     final height =
-        edgePanelHeight(viewSize, shortcuts: shortcuts) *
+        edgePanelHeight(viewSize, shortcuts: shortcuts, split: split) *
         progress.clamp(0.0, 1.0);
     return Rect.fromLTWH(0, viewSize.height - height, viewSize.width, height);
   }
@@ -144,9 +185,14 @@ class ReferenceShellMetrics {
   static Rect edgePanelScrollStripRect(
     Size viewSize, {
     required bool shortcuts,
+    required bool split,
   }) {
     final width = edgePanelScrollStripWidth.clamp(0.0, viewSize.width);
-    final panelHeight = edgePanelHeight(viewSize, shortcuts: shortcuts);
+    final panelHeight = edgePanelHeight(
+      viewSize,
+      shortcuts: shortcuts,
+      split: split,
+    );
     return Rect.fromLTWH(
       viewSize.width - width,
       0,
@@ -160,8 +206,14 @@ class ReferenceShellMetrics {
     required double progress,
     required bool scrollStripVisible,
     required bool shortcuts,
+    required bool split,
   }) {
-    final panel = edgePanelRect(viewSize, progress, shortcuts: shortcuts);
+    final panel = edgePanelRect(
+      viewSize,
+      progress,
+      shortcuts: shortcuts,
+      split: split,
+    );
     return <Rect>[
       // The opening swipe belongs to the keyboard too: keep the current
       // editor focused before any part of the keyboard is on screen.
@@ -169,7 +221,7 @@ class ReferenceShellMetrics {
         edgePanelGestureRect(viewSize).intersect(Offset.zero & viewSize),
       if (panel.height > 0.0) panel,
       if (scrollStripVisible)
-        edgePanelScrollStripRect(viewSize, shortcuts: shortcuts),
+        edgePanelScrollStripRect(viewSize, shortcuts: shortcuts, split: split),
     ];
   }
 
@@ -210,11 +262,13 @@ class ReferenceShellMetrics {
     Size surface,
     double keyboardProgress, {
     required bool shortcuts,
+    required bool split,
   }) {
     final bottom = edgePanelRect(
       viewSize,
       keyboardProgress,
       shortcuts: shortcuts,
+      split: split,
     ).top;
     final top = statusBarHeight.clamp(0.0, bottom).toDouble();
     return Rect.fromLTWH(

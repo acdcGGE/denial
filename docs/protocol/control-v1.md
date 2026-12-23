@@ -264,6 +264,7 @@ for mutations, after the native live update and persistent commit succeed.
 | `settings.shortcuts.update` | revision, `existing_shortcut`, and replacement | Replace and commit a binding |
 | `settings.shortcuts.remove` | revision and shortcut identity | Remove and commit a binding |
 | `settings.shortcuts.restore` | `{"expected_revision":3}` | Restore default bindings |
+| `settings.shortcuts.record` | none | The next chord the user presses, below |
 
 All mutations use optimistic concurrency. A stale revision returns
 `conflict`; the client must read the relevant snapshot again rather than
@@ -486,6 +487,51 @@ as a fallback. An unsupported method or failed query means unknown status, never
 output as its saved wallpaper preview. Appearance polls every three seconds;
 leaving the page disposes the subscription.
 
+## Windows
+
+`windows.get` is read-only. It lists what Denial knows about the session's
+windows, built when asked: nothing is kept or counted per frame for it.
+
+```json
+{"version":1,"id":7,"method":"windows.get"}
+```
+
+```json
+{"windows":[{"id":"17","pid":42,"app_id":"org.game","title":"Game","x11":false,
+             "output":"DSI-1","focused":true,"fullscreen":true,"minimized":false,
+             "locked":false,"frames":"output","paused":false}],
+ "idle_inhibitors":[{"why":"wayland","pid":42,"window":"17","active":true}],
+ "sleep_holds":[{"why":"sound","app":"org.music","pid":51}],
+ "game":{"window":"17","pid":42,"floors":[{"tid":55,"util_min":512,"util_max":1024}]}}
+```
+
+- `id` is the window's stable id, the one the shell and foreign toplevels
+  use. `pid` is the process behind the window's connection (for X11, the
+  process the window names) and may be null. `output` is the connector the
+  window is on.
+- `frames` is how often the window gets frame callbacks: `output` on every
+  frame of its output, `once_a_second` while the composer hides all of it,
+  `none` while it is minimized on the phone, until it is restored. `paused`
+  is `frames == "none"`: minimized windows on the desktop and on a desk next
+  to the phone keep drawing. `locked` means the lock screen covers the window
+  and keeps it suspended.
+- `idle_inhibitors` lists every idle inhibitor: `why` is `wayland` for a
+  surface's inhibitor, with its window and process, and `dbus` for apps that
+  asked through the inhibit portal, which names neither, and `motion` for the
+  focused full-screen window while what it shows moves. A Wayland inhibitor
+  is `active` only while its window is shown and not minimized.
+- `sleep_holds` lists what keeps the system awake while the screen still goes
+  dark and locks: `sound` for each stream that plays to the user, `recording`
+  for each that records from a microphone, with its app and process, `dbus`
+  for apps that hold suspend through the inhibit portal, and `logind` while a
+  systemd-logind `sleep` block inhibitor is active.
+- `game` is the focused fullscreen window the CPU floors treat as a game, or
+  null. `floors` are the `sched_util_min` and `sched_util_max` its threads
+  have now; empty while the CPU hints are off or have set none.
+
+There is no method that closes a window: anything that reaches the control
+socket could then close other apps' windows.
+
 ## Color correction
 
 Displays whose EDID primaries differ from sRGB show the sRGB scene converted to
@@ -595,6 +641,21 @@ Native `supported_actions` no longer advertises legacy `openApplications`.
 Schema 11 migrates saved uses to `denial_launcher.openApplications`; new default
 bindings use that plugin target. `ui status` advertises the generic bridge as
 `pluginActionsV1` in `capabilities`.
+
+### Recording a shortcut
+
+`settings.shortcuts.record` lets a shortcut be set by pressing it. Super
+never reaches an application, so the compositor records the chord itself.
+It starts only while the process that asks has keyboard focus; otherwise
+the answer is the error `not_focused`. While it waits, keys reach no
+application and no shortcut, except VT switching and the emergency exit.
+The answer comes once the user presses a chord:
+`{"kind":"recorded","shortcut":"Super+Shift+F"}`, in the canonical form the
+other shortcut methods take, or `{"kind":"cancelled"}` after Escape alone, a
+move of keyboard focus to another process, a locked session or a newer
+recording. Super pressed and released alone records `Super`. Shortcuts name
+physical keys, so the chord names the key pressed whatever the layout.
+Closing the connection cancels the recording; nothing is answered then.
 
 ### Plugin settings pages
 

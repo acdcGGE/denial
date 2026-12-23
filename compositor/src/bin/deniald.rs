@@ -5,6 +5,8 @@
 mod ambient_display;
 #[path = "deniald/application_theming.rs"]
 mod application_theming;
+#[path = "deniald/backdrop_sample.rs"]
+mod backdrop_sample;
 #[path = "deniald/atomic_file.rs"]
 mod atomic_file;
 use denial_authentication as authentication;
@@ -72,6 +74,8 @@ mod local_windows;
 use denial_platform::loop_wake;
 #[path = "deniald/native_shortcut.rs"]
 mod native_shortcut;
+#[path = "deniald/night_light.rs"]
+mod night_light;
 #[path = "deniald/notification_server.rs"]
 mod notification_server;
 #[path = "deniald/options.rs"]
@@ -221,8 +225,9 @@ use flutter_scene_sync::{
     synchronize_wayland_cursor, try_synchronize_flutter_buffers,
 };
 use flutter_service_sync::{
-    publish_software_keyboard_state, synchronize_authentication_boundary, synchronize_clipboard,
-    synchronize_fingerprint_display_wake, synchronize_notification_events,
+    publish_software_keyboard_state, read_unlocked_home, synchronize_activation_tokens,
+    synchronize_authentication_boundary,
+    synchronize_clipboard, synchronize_fingerprint_display_wake, synchronize_notification_events,
     synchronize_shell_keyboard, synchronize_system_control_events, synchronize_xembed_tray,
 };
 use flutter_session::{
@@ -257,9 +262,9 @@ use output_control::{
     ShellControlCommand, SystemControlCommand, SystemControlWaitKind,
 };
 use output_topology::{
-    ConfiguredOutputs, ConnectedConnector, RuntimeOutputConfiguration, configured_outputs,
-    connected_outputs, scan_connected_connectors, stage_output_vrr, topology_for_outputs,
-    update_topology_for_outputs,
+    ConfiguredOutputs, ConnectedConnector, ConnectorScanner, RuntimeOutputConfiguration,
+    configured_outputs, connected_outputs, scan_connected_connectors, stage_output_vrr,
+    topology_for_outputs, update_topology_for_outputs,
 };
 use output_topology::{
     configuration_from_output_request, output_control_state, output_request_changes_only_transforms,
@@ -402,14 +407,23 @@ fn main() {
     }
 
     let result = denial_main();
-    let result = result.and_then(|()| gpu_transfer::finish_process_workers().map_err(Into::into));
-    if let Err(error) = result {
-        // Returning Result::Err from main becomes status 1, which display
-        // managers can mistake for an orderly session exit. Preserve the
-        // abnormal-termination distinction (and a usable core dump) for the
-        // failures which cannot be recovered inside the compositor.
+    let teardown = gpu_transfer::finish_process_workers();
+    if let Err(error) = teardown {
+        if let Err(main_error) = result {
+            eprintln!("deniald: fatal error: {main_error}");
+        }
+        // A detached GPU transfer worker is still alive or panicked; aborting
+        // avoids running Mesa/LLVM C atexit destructors under it and keeps a
+        // core dump of the hung worker.
         eprintln!("deniald: fatal error: {error}");
         std::process::abort();
+    }
+    if let Err(error) = result {
+        // Exit cleanly instead of aborting: handled errors have already
+        // unwound and logged their reason, so a core dump adds nothing.
+        // `denial-session` maps status 1 to 2 for SDDM.
+        eprintln!("deniald: fatal error: {error}");
+        std::process::exit(1);
     }
     if lifecycle::restart_requested() {
         std::process::exit(lifecycle::RESTART_EXIT_STATUS);
