@@ -1,16 +1,8 @@
 diff --git a/libraries/denial-plugins/src/builder.rs b/libraries/denial-plugins/src/builder.rs
-index b4373d8..9d61207 100644
+index f04f2a9..9d61207 100644
 --- a/libraries/denial-plugins/src/builder.rs
 +++ b/libraries/denial-plugins/src/builder.rs
-@@ -90,7 +90,6 @@ pub fn compiler_fingerprint(
-         "impellerc",
-         "flutter_patched_sdk",
-         "shader_lib",
--        "gen/const_finder.dart.snapshot",
-         "icudtl.dat",
-     ] {
-         include(&format!("engine/{name}"), &output.join(name), digests)?;
-@@ -145,7 +144,7 @@ pub fn build(
+@@ -144,7 +144,7 @@ pub fn build(
      progress: &dyn Fn(&str),
  ) -> Result<Map> {
      validate_id(id)?;
@@ -32,10 +24,10 @@ index db21754..91ab43e 100644
      known.then(|| target.to_owned())
  }
 diff --git a/libraries/denial-plugins/src/tools.rs b/libraries/denial-plugins/src/tools.rs
-index 37f1498..41f9b4c 100644
+index 541511e..2bfa3a8 100644
 --- a/libraries/denial-plugins/src/tools.rs
 +++ b/libraries/denial-plugins/src/tools.rs
-@@ -548,7 +548,7 @@ impl Kit {
+@@ -455,7 +455,7 @@ impl Kit {
          let constraint = text(&manifest, "dartConstraint").unwrap_or("");
          let target = text(&manifest, "engineTarget").unwrap_or("");
          if manifest.get("schema").and_then(Value::as_i64) != Some(1)
