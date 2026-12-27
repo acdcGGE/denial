@@ -89,6 +89,7 @@ let
       "plugins/denial_launcher"
       "plugins/denial_clock"
       "plugins/denial_pets"
+      "plugins/denial_mix"
       "protocol"
     ];
     sourceLockHash = builtins.hashFile "sha256" (src.origSrc + "/dart_shell/pubspec.lock");
@@ -113,6 +114,7 @@ let
       "plugins/denial_launcher"
       "plugins/denial_clock"
       "plugins/denial_pets"
+      "plugins/denial_mix"
       "plugins/builtins.yaml"
       "protocol/generated/dart"
       "compositor/core/src/lib.rs"
@@ -136,7 +138,6 @@ let
     "docs/man"
     "docs/PLUGIN_DEVELOPMENT.md"
     "packaging/arch/denial-portal.service"
-    "packaging/denial-fingerprint.rules"
     "packaging/denial-protect-session"
     "packaging/denial-protect@.service"
     "packaging/denial-protect.rules"
@@ -244,8 +245,6 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       $out/share/xdg-desktop-portal/denial-portals.conf
     install -Dm644 ${packageSrc}/packaging/arch/denial.portal \
       $out/share/xdg-desktop-portal/portals/denial.portal
-    install -Dm644 ${packageSrc}/packaging/denial-fingerprint.rules \
-      $out/share/polkit-1/rules.d/50-denial-fingerprint.rules
     install -Dm644 ${packageSrc}/packaging/denial-protect.rules \
       $out/share/polkit-1/rules.d/50-denial-protect.rules
     install -Dm755 ${packageSrc}/packaging/denial-protect-session \
@@ -267,6 +266,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
     install -Dm644 ${packageSrc}/packaging/arch/xdg-desktop-portal-wlr-Denial \
       $out/etc/xdg/xdg-desktop-portal-wlr/Denial
+    substituteInPlace $out/etc/xdg/xdg-desktop-portal-wlr/Denial \
+      --replace-fail '/usr/lib/denial-apps/polkit' "$out/lib/denial-apps/polkit"
     install -Dm644 ${packageSrc}/packaging/arch/session.conf \
       $out/etc/denial/session.conf
     install -Dm644 ${packageSrc}/packaging/arch/outputs.conf \

@@ -183,7 +183,7 @@ mod insets;
 #[path = "wayland_frontend/managed_window.rs"]
 mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
-pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
+pub(super) use input::{dispatch_shell_keyboard, phone_screen_on, reconcile_flutter_pointer_route};
 pub(super) use input::eis::command as eis_command;
 #[path = "wayland_frontend/ambient.rs"]
 mod ambient;
@@ -215,6 +215,8 @@ mod security_context;
 #[path = "wayland_frontend/startup.rs"]
 mod startup;
 pub(crate) use startup::FrontendConfig;
+#[path = "wayland_frontend/subsurface_position.rs"]
+mod subsurface_position;
 #[path = "wayland_frontend/surface_pipeline.rs"]
 mod surface_pipeline;
 pub(crate) use screencopy::{
@@ -301,18 +303,24 @@ use topology::{
     centered_transient_geometry, choose_popup_output, clamp_window_geometry, configure_output,
     output_logical_bounds, saturating_point_sub,
 };
-use window_management::{ShellFrame, ShellFrames};
+pub(super) use window_management::ShellFrame;
+use window_management::{ShellFrames, shell_content_geometry};
 pub(super) use window_management::{
     apply_window_commands, finalize_topology_window_reconciliation, finish_desk_window_drag,
-    queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
-    refuse_window_commands, synchronize_over_lock_window,
+    leave_lock_camera, queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
+    refuse_window_commands, release_window_for_move_drag, rest_window_below_top_edge,
+    shell_frame_geometry,
+    synchronize_over_lock_window, window_accepts_deferred_move_grab,
 };
-use window_management::{shell_content_geometry, shell_frame_geometry};
 use window_registry::{WindowId, WindowRegistry};
 pub(crate) use window_rules::WindowRule;
 
 const MAX_PENDING_DMABUF_IMPORTS: usize = 128;
 const XDG_ACTIVATION_TOKEN_LIFETIME: Duration = Duration::from_secs(10);
+/// On a phone there is no taskbar to flash when an already-open app asks for
+/// attention. An activation request arriving right after a user press on the
+/// phone still brings that window to the front.
+const MOBILE_ACTIVATION_GRACE: Duration = Duration::from_secs(3);
 /// How often a window or layer surface the composer hides gets its frame
 /// callbacks: once a second, a little early so a client timing them lands
 /// within it.
@@ -566,6 +574,8 @@ pub(super) struct WaylandFrontend {
     shm_snapshot_bytes: usize,
     shm_snapshot_budget_bytes: usize,
     next_shm_revision: u64,
+    /// Surfaces whose SHM snapshot is out of date under an opaque child.
+    covered_shm_surfaces: Vec<WlSurface>,
     committed_surfaces_scratch: Vec<WlSurface>,
     published_surface_ids_scratch: Vec<u64>,
     scene_windows_scratch: Vec<WindowDescription>,
@@ -666,6 +676,9 @@ pub(super) struct WaylandFrontend {
     ///
     /// This bypasses Flutter hit testing while a Wayland client owns input.
     pending_cursor_position: Option<(f64, f64)>,
+    /// Scene-space pointer or contact position queued by an active floating
+    /// window move grab so the shell can evaluate per-monitor snap zones.
+    pending_drag_position: Option<(f64, f64)>,
     flutter_touch_slots: HashSet<i32>,
     /// Touch slots delivered to a shared widget surface while simultaneously
     /// observed by Flutter's gesture arena (`slot -> widget_id`).
@@ -725,6 +738,9 @@ pub(super) struct WaylandFrontend {
     dark_panels: Vec<String>,
     /// The output under the last touch down or button press.
     last_press_output: Option<OutputId>,
+    /// When the user last pressed on the phone's screen (or a key while the
+    /// phone had focus), for mobile activation grace.
+    last_phone_press_at: Option<std::time::Instant>,
     idle_inhibitors: IdleInhibitors,
     idle_inhibition_dirty: bool,
     /// Windows were shown, hidden, opened or closed since bypass charging
@@ -831,8 +847,10 @@ fn initial_xdg_placement_policy(
 struct PendingClientSizedPlacement {
     requested_location: Point<i32, Logical>,
     output_id: OutputId,
-    /// Where a window rule puts it instead, from -1 to 1 across the work area.
+    /// Where a window rule or PiP default puts it instead, from -1 to 1 across the work area.
     position: Option<(f64, f64)>,
+    /// Logical inset inside the work area when aligning with `position`.
+    margin: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -1258,6 +1276,7 @@ impl WaylandFrontend {
             client_state.peer_uid = Some(credentials.uid);
         }
         client_state.chromium_browser = app_specific::is_chromium_browser(client_state.peer_pid);
+        client_state.gecko_browser = app_specific::is_gecko_browser(client_state.peer_pid);
         client_state.own_dialog =
             security_context.is_none() && own_dialogs::is_dialog_program(client_state.peer_pid);
         client_state.security_context = security_context;

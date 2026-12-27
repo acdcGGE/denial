@@ -10,8 +10,10 @@ use tracing::{debug, warn};
 
 use super::super::PendingWindowEvent;
 use super::super::RuntimeState;
-use super::super::window_grab::LayoutPreviewSet;
-use super::super::window_grab::constrain_dimension;
+use super::super::window_grab::{
+    DeferredMoveRestore, LayoutPreviewSet, centered_restored_content_geometry, constrain_dimension,
+    resting_below_top_edge,
+};
 use super::super::window_layout::{LayoutDirection, LayoutSpace};
 use super::super::window_placement_store::RestoredWindowPlacement;
 use super::super::wire::{
@@ -63,15 +65,15 @@ pub(super) fn configured_window_size(
 /// client draws, and what lies between. This is the between, and the only
 /// place it is defined: every content rectangle is its frame less this.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct ShellFrame {
-    pub(super) left: i32,
-    pub(super) top: i32,
-    pub(super) right: i32,
-    pub(super) bottom: i32,
+pub(in super::super) struct ShellFrame {
+    pub(in super::super) left: i32,
+    pub(in super::super) top: i32,
+    pub(in super::super) right: i32,
+    pub(in super::super) bottom: i32,
 }
 
 impl ShellFrame {
-    pub(super) const NONE: Self = Self::uniform(0);
+    pub(in super::super) const NONE: Self = Self::uniform(0);
 
     pub(super) const fn uniform(width: i32) -> Self {
         Self {
@@ -82,11 +84,11 @@ impl ShellFrame {
         }
     }
 
-    pub(super) const fn width(self) -> i32 {
+    pub(in super::super) const fn width(self) -> i32 {
         self.left.saturating_add(self.right)
     }
 
-    pub(super) const fn height(self) -> i32 {
+    pub(in super::super) const fn height(self) -> i32 {
         self.top.saturating_add(self.bottom)
     }
 
@@ -199,7 +201,7 @@ pub(super) fn shell_content_geometry(
 }
 
 /// The outer rectangle of a window whose content is `content`.
-pub(super) fn shell_frame_geometry(
+pub(in super::super) fn shell_frame_geometry(
     mut content: Rectangle<i32, Logical>,
     margins: ShellFrame,
 ) -> Rectangle<i32, Logical> {
@@ -327,12 +329,14 @@ fn shell_maximized_geometry(
     ))
 }
 
-fn preserves_client_fullscreen_geometry(
-    client_fullscreen: bool,
+/// Whether a shell configure only repeats the rectangle a fullscreen or
+/// maximized client already has.
+fn echoes_client_state_geometry(
+    client: ClientWindowState,
     current_target: Rectangle<i32, Logical>,
     requested_target: Rectangle<i32, Logical>,
 ) -> bool {
-    client_fullscreen && current_target == requested_target
+    (client.fullscreen || client.maximized) && current_target == requested_target
 }
 
 fn authoritative_geometry_rejects_configure(
@@ -343,7 +347,7 @@ fn authoritative_geometry_rejects_configure(
     geometry_owned && current_target != requested_target
 }
 
-fn transfer_restore_geometry(
+pub(super) fn transfer_restore_geometry(
     mut restore: Rectangle<i32, Logical>,
     source_output: Rectangle<i32, Logical>,
     destination_output: Rectangle<i32, Logical>,
@@ -967,25 +971,21 @@ fn configure_client_window(
         return;
     }
 
-    let (preserve_client_fullscreen, transferred_shell_restore) = {
+    let (preserve_client_state, transferred_shell_restore) = {
         let frontend = state.frontend_mut();
         let current_target = frontend.window_geometry_target(window);
-        let preserve_client_fullscreen = !exact
-            && preserves_client_fullscreen_geometry(
-                facts.client_state.fullscreen,
-                current_target,
-                target,
-            );
+        let preserve_client_state =
+            !exact && echoes_client_state_geometry(facts.client_state, current_target, target);
         let transferred_shell_restore =
             transfer_shell_restore_between_outputs(frontend, root_surface, current_target, target);
-        (preserve_client_fullscreen, transferred_shell_restore)
+        (preserve_client_state, transferred_shell_restore)
     };
-    if !preserve_client_fullscreen {
+    if !preserve_client_state {
         // A different rectangle is a shell-authored move/resize, so the client
-        // protocol must stop constraining geometry. An identical fullscreen
-        // rectangle is only Flutter echoing the XDG/EWMH transition Rust
-        // already granted; clearing it would make browsers require a second
-        // click.
+        // protocol must stop constraining geometry. An identical fullscreen or
+        // maximized rectangle is only Flutter echoing the XDG/EWMH transition
+        // Rust already granted; clearing it would make browsers require a
+        // second click.
         clear_client_geometry_constraints(window);
         state
             .frontend_mut()
@@ -1432,15 +1432,34 @@ fn restore_minimized_window_for_move(state: &mut RuntimeState, window_id: u64) {
         .push(PendingWindowEvent::Action(window_id, WindowAction::Restore));
 }
 
-/// Shows the calls app's window over the phone's lock screen while one of
-/// its calls stands: restored, running, and the screen woken when it first
-/// shows there.
+/// Shows one window over the phone's lock screen, restored and running: the
+/// calls app's while one of its calls stands, the clock app's while its
+/// alarm rings, or the camera's while `lock_camera` lets it. The screen wakes
+/// when a window first shows there.
 pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
     let app_id = state.over_lock_app();
+    let camera = state.lock_camera_turn(app_id.is_some());
     let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
-    let Some(window) = frontend.set_over_lock_app(app_id.as_deref()) else {
+    let window = match app_id {
+        Some(app_id) => frontend.window_of_app(&app_id),
+        None => camera.over_lock.and_then(|id| frontend.window_for_id(id)),
+    };
+    let shown = frontend.set_over_lock_window(window);
+    if let Some(window) = camera.put_away {
+        put_lock_camera_away(state, window);
+    }
+    if let Some(window) = camera
+        .bring_forward
+        .and_then(|id| state.frontend().window_for_id(id))
+    {
+        activate_window(state, &window, SERIAL_COUNTER.next_serial());
+    }
+    let Some(window) = shown else {
+        return;
+    };
+    let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
     if let Some(window_id) = frontend
@@ -1450,6 +1469,25 @@ pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
         restore_minimized_window_for_move(state, window_id);
     }
     state.note_user_activity();
+    state.scene_sync.mark_dirty();
+}
+
+/// The person left the camera over the lock screen: the lock screen covers
+/// it again.
+pub(crate) fn leave_lock_camera(state: &mut RuntimeState) {
+    if let Some(window) = state.lock_camera.leave() {
+        state.frontend_mut().set_over_lock_window(None);
+        put_lock_camera_away(state, window);
+    }
+}
+
+fn put_lock_camera_away(state: &mut RuntimeState, window_id: u64) {
+    let window = state.frontend().window_for_id(window_id);
+    if let Some(window) = window
+        && !state.frontend().window_is_minimized(window_id)
+    {
+        apply_managed_minimize(state, &window, true);
+    }
     state.scene_sync.mark_dirty();
 }
 
@@ -3063,7 +3101,7 @@ pub(super) fn apply_managed_client_state_request(
     true
 }
 
-/// Common admission gate for protocol-initiated move and resize grabs.
+/// Common admission gate for protocol-initiated resize grabs.
 pub(super) fn managed_client_grab_allowed(state: &RuntimeState, window: &Window) -> bool {
     let Some(facts) = ManagedWindow::new(window).map(|window| window.facts()) else {
         return false;
@@ -3085,6 +3123,150 @@ pub(super) fn managed_client_grab_allowed(state: &RuntimeState, window: &Window)
         return false;
     }
     true
+}
+
+/// Admission gate for protocol-initiated floating move grabs. Unlike resize, a
+/// maximized floating client may begin a move grab; moving past the drag
+/// threshold unmaximizes and anchors it under the pointer.
+pub(super) fn managed_client_move_grab_allowed(state: &RuntimeState, window: &Window) -> bool {
+    let Some(facts) = ManagedWindow::new(window).map(|window| window.facts()) else {
+        return false;
+    };
+    if facts.override_redirect
+        || facts.client_state.fullscreen
+        || state
+            .wayland
+            .as_ref()
+            .is_some_and(|frontend| frontend.window_is_layout_managed(window))
+    {
+        return false;
+    }
+    if state.wayland.as_ref().is_some_and(|frontend| {
+        frontend.window_shell_fullscreen_locked(window)
+            || frontend.exact_window_geometry(window).is_some()
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Returns the free-size restore target when dragging `window` should wait for
+/// the drag threshold before releasing a snapped or maximized presentation.
+pub(crate) fn deferred_move_restore(
+    frontend: &WaylandFrontend,
+    window: &Window,
+) -> Option<DeferredMoveRestore> {
+    if frontend.window_is_layout_managed(window) {
+        return None;
+    }
+    let presentation = frontend.managed_window_presentation(window);
+    if presentation.fullscreen {
+        return None;
+    }
+    match frontend.window_shell_presentation(window) {
+        Some(ShellWindowPresentation::Maximized { normal_geometry }) => Some(DeferredMoveRestore {
+            normal_size: bound_geometry_size(normal_geometry).size,
+            was_maximized: true,
+        }),
+        Some(ShellWindowPresentation::Area {
+            normal_geometry, ..
+        }) => Some(DeferredMoveRestore {
+            normal_size: bound_geometry_size(normal_geometry).size,
+            was_maximized: false,
+        }),
+        Some(ShellWindowPresentation::Fullscreen { .. }) => None,
+        None if presentation.maximized => {
+            let root = frontend.window_root_surface(window);
+            let normal_size = root
+                .as_ref()
+                .and_then(|surface| frontend.window_record_for_surface(&surface.id()))
+                .and_then(|record| record.restore_geometry)
+                .map(|geometry| bound_geometry_size(geometry).size)
+                .unwrap_or_else(|| bound_geometry_size(frontend.window_geometry_target(window)).size);
+            Some(DeferredMoveRestore {
+                normal_size,
+                was_maximized: true,
+            })
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn window_accepts_deferred_move_grab(
+    frontend: &WaylandFrontend,
+    window: &Window,
+) -> bool {
+    ManagedWindow::new(window).is_some_and(|managed| {
+        let facts = managed.facts();
+        !facts.override_redirect
+            && !facts.client_state.fullscreen
+            && !frontend.window_shell_fullscreen_locked(window)
+            && !frontend.window_is_layout_managed(window)
+    })
+}
+
+/// Releases a snapped or maximized window when an interactive move crosses the
+/// drag threshold, anchoring its restored free size under the pointer.
+pub(crate) fn release_window_for_move_drag(
+    state: &mut RuntimeState,
+    window: &Window,
+    restore: DeferredMoveRestore,
+    pointer_current: Point<f64, Logical>,
+) -> Rectangle<i32, Logical> {
+    let restored = {
+        let frontend = state.frontend();
+        let current_content = frontend.window_geometry_target(window);
+        let current_margins = if restore.was_maximized {
+            frontend.maximized_frame_for(window)
+        } else {
+            frontend.frame_for(window)
+        };
+        let normal_margins = frontend.frame_for(window);
+        let (minimum, maximum) = frontend.window_size_constraints(window);
+        let restored_size = configured_window_size(restore.normal_size, minimum, maximum, false);
+        centered_restored_content_geometry(
+            current_content,
+            current_margins,
+            normal_margins,
+            restored_size,
+            pointer_current,
+        )
+    };
+    if let Some(root) = state.frontend().window_root_surface(window) {
+        let frontend = state.frontend_mut();
+        let surface_id = root.id();
+        frontend.take_shell_presentation(&surface_id);
+        frontend.clear_restore_geometry(&surface_id);
+    }
+    configure_shell_owned_geometry(state, window, restored, WindowGeometryAuthority::Pending);
+    if restore.was_maximized {
+        queue_window_action_for_window(state, window, WindowAction::Restore);
+    }
+    restored
+}
+
+/// Ends the drag of a window centered on the pointer: one let go with its
+/// title bar above the work area of the pointer's output moves down to show
+/// it. Returns where the window rests.
+pub(crate) fn rest_window_below_top_edge(
+    state: &mut RuntimeState,
+    window: &Window,
+    current: Rectangle<i32, Logical>,
+    pointer: Point<f64, Logical>,
+) -> Rectangle<i32, Logical> {
+    let frontend = state.frontend_mut();
+    let at_pointer = Rectangle::new(pointer.to_i32_floor(), (1, 1).into());
+    let Some(work_area) = frontend
+        .output_for_geometry(at_pointer)
+        .map(|entry| frontend.maximize_work_area(Some(&entry.output), entry.logical_geometry))
+    else {
+        return current;
+    };
+    let resting = resting_below_top_edge(current, frontend.frame_for(window).top, work_area.loc.y);
+    if resting != current {
+        frontend.set_window_geometry_target(window, resting);
+    }
+    resting
 }
 
 pub(super) fn apply_managed_minimize(
@@ -3192,8 +3374,9 @@ mod tests {
     use smithay::utils::{Logical, Point, Rectangle, Size};
 
     use super::{
-        ShellFrame, ShellFrames, authoritative_geometry_rejects_configure, configured_window_size,
-        shell_content_geometry, shell_frame_geometry,
+        ClientWindowState, ShellFrame, ShellFrames, authoritative_geometry_rejects_configure,
+        configured_window_size, echoes_client_state_geometry, shell_content_geometry,
+        shell_frame_geometry,
     };
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> Rectangle<i32, Logical> {
@@ -3212,6 +3395,27 @@ mod tests {
         assert!(!authoritative_geometry_rejects_configure(
             false, tile, fullscreen
         ));
+    }
+
+    #[test]
+    fn a_shell_echo_keeps_the_client_state_and_a_move_ends_it() {
+        let granted = rect(0, 33, 1508, 975);
+        let moved = rect(40, 33, 1508, 975);
+        let normal = ClientWindowState::default();
+        let maximized = ClientWindowState {
+            maximized: true,
+            ..normal
+        };
+        let fullscreen = ClientWindowState {
+            fullscreen: true,
+            ..normal
+        };
+
+        for client in [maximized, fullscreen] {
+            assert!(echoes_client_state_geometry(client, granted, granted));
+            assert!(!echoes_client_state_geometry(client, granted, moved));
+        }
+        assert!(!echoes_client_state_geometry(normal, granted, granted));
     }
 
     #[test]

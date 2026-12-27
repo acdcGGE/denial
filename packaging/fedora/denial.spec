@@ -30,7 +30,6 @@ Requires:       xorg-x11-server-Xwayland
 Requires:       xdg-desktop-portal
 Requires:       xdg-desktop-portal-gtk
 Requires:       xdg-desktop-portal-wlr
-Requires:       zenity
 Recommends:     google-noto-color-emoji-fonts
 Recommends:     google-noto-sans-cjk-vf-fonts
 Recommends:     libddcutil.so.5()(64bit)
@@ -157,7 +156,6 @@ fi
 /usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png
 /usr/share/xdg-desktop-portal/denial-portals.conf
 /usr/share/xdg-desktop-portal/portals/denial.portal
-/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules
 /usr/share/polkit-1/rules.d/50-denial-protect.rules
 %{?runtime_version_path:%{runtime_version_path}}
 

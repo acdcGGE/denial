@@ -218,8 +218,14 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
               ),
             )
           : null;
+      final app = lockOpenApp(groupKey);
+      final appName = app == null
+          ? null
+          : ref.watch(lockShortcutAppProvider(app)).value?.name;
       _opens = opening != null
           ? notificationAppName(opening, l10n)
+          : app != null
+          ? appName
           : player == null
           ? null
           : player.isEmpty
@@ -244,6 +250,11 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
           )
         : authentication.fingerprintAfterTyped
         ? (l10n.lockPinAfterRestart, ShellMediaColors.lightForegroundSecondary)
+        : authentication.fingerprintExhausted
+        ? (
+            l10n.lockPinAfterFingerprints,
+            ShellMediaColors.lightForegroundSecondary,
+          )
         : (null, ShellMediaColors.lightForegroundSecondary);
 
     return _PinStageFrame(

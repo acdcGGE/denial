@@ -70,11 +70,13 @@ buffer, so outputs are clocked and backpressured independently. Output views are
 A build without the Flutter feature allocates one desktop-wide atlas instead,
 with each CRTC scanning a distinct source rectangle of it.
 
-Denial's Flutter engine is a Slimpeller build: it runs Impeller GLES, while
-Skia's Ganesh and Graphite renderers are disabled at engine-generation time.
-The locked engine fork connects Impeller directly to the rotating
-compositor-owned FBOs, preserves each buffer's damage, and keeps external
-client textures alive through native GPU fences.
+Denial renders with Vulkan: the locked engine fork stages each frame as an
+ordered list, and Stagecraft draws it into the output's buffer together with the
+client windows. On a GPU Vulkan cannot open, both sides use GLES, and the fork
+connects Impeller directly to the rotating compositor-owned FBOs. Either way the
+frame path preserves each buffer's damage and keeps external client textures
+alive through native GPU fences. The engine is a Slimpeller build: Skia's Ganesh
+and Graphite renderers are disabled at engine-generation time.
 
 Atomic presentation synchronization lives in the in-tree
 `denial_core::volition` library module at `compositor/core/src/volition/`. Volition
@@ -146,15 +148,17 @@ orientation after buffer-coordinate cropping and swaps layout dimensions for
 quarter turns. Droidloom can therefore supply original Android layers as
 ordinary subsurfaces instead of flattening every supported task in Android.
 
-A window made of several surfaces is drawn from their buffers as they are.
-One surface that is the whole window is sampled like any other client.
-Stagecraft draws up to four surfaces in one window draw: the window shader
-samples each layer's own buffer at its place, turned and cropped as the
-surface asks, and blends them in order before the window's corners, opacity
-and backdrop apply, so the result is the one a single image of the window
-would give. A window of more surfaces, and the GLES composition, first draw
-the surfaces into one image; deniald then logs `window copied` for that
-window, at most once every ten seconds.
+A window made of several surfaces is drawn from their buffers as they are. One
+surface that is the whole window is sampled like any other client. Stagecraft
+draws up to four surfaces in one window draw: the window shader samples each
+layer's own buffer at its place, turned and cropped as the surface asks,
+through its own YCbCr conversion and HDR grade, and blends them in order before
+the window's corners, opacity and backdrop apply, so the result is the one a
+single image of the window would give. A window of more surfaces, and the GLES
+composition, first draw the surfaces into one image; deniald then logs `window
+copied` for that window, at most once every ten seconds. That image holds the
+scene's colors, so such a window with HDR or otherwise described colors stays a
+tree of surfaces that the engine draws.
 
 ## Input
 

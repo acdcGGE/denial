@@ -1,10 +1,7 @@
 import 'dart:async' show unawaited;
-import 'dart:typed_data' show ByteData;
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart' show GestureBinding;
-import 'package:flutter/scheduler.dart' show SchedulerBinding;
-import 'package:flutter/services.dart' show ServicesBinding;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,12 +9,15 @@ import '../config/startup_environment.dart';
 import '../desktop/desktop_window_render_telemetry.dart';
 import '../launcher/runtime_paths.dart';
 import '../local_apps/local_flutter_application.dart';
+import '../state/lock_frame.dart';
 import 'encrypted_home.dart';
+import 'shell_motion_activity.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
 
 import '../wallpaper/state/wallpaper_controller.dart';
 import '../wallpaper/wallpaper.dart';
+import '../widgets/shell_piece_slot.dart';
 
 /// Initial touch-panel lag margin before enough touch move intervals are
 /// observed. deniald stamps touch with the panel's own sample time, so at
@@ -171,39 +171,6 @@ class AdaptiveTouchSamplingOffset {
   }
 }
 
-/// Tells deniald while the shell animates, so a platform that lets Denial
-/// raise its GPU clock holds it for motion that no input drives, such as an
-/// arriving banner. An animation is a ticker that has scheduled the next
-/// frame; a one-off frame callback is not, so two consecutive frames are
-/// required. Only changes are sent, never one message per frame.
-abstract final class _AnimationActivity {
-  static const String _channel = 'denial/animation';
-  static final ByteData _started = ByteData(1)..setUint8(0, 1);
-  static final ByteData _stopped = ByteData(1);
-  static int _frames = 0;
-  static bool _reported = false;
-
-  static void install() =>
-      SchedulerBinding.instance.addPersistentFrameCallback(_frame);
-
-  static void _frame(Duration _) {
-    if (SchedulerBinding.instance.transientCallbackCount == 0) {
-      _frames = 0;
-      if (_reported) _report(false);
-      return;
-    }
-    if (++_frames >= 2 && !_reported) _report(true);
-  }
-
-  static void _report(bool animating) {
-    _reported = animating;
-    ServicesBinding.instance.defaultBinaryMessenger.send(
-      _channel,
-      animating ? _started : _stopped,
-    );
-  }
-}
-
 typedef DenialLocalApplicationsBuilder = List<LocalFlutterApplication> Function(
   StartupEnvironment environment,
 );
@@ -220,7 +187,7 @@ Future<void> runDenialShell({
   final environment = StartupEnvironment.capture();
   WidgetsFlutterBinding.ensureInitialized();
   AdaptiveTouchSamplingOffset.install();
-  _AnimationActivity.install();
+  ShellMotionActivity.install();
   MotionTelemetry.install(enabled: environment.flag('DENIAL_DART_FRAME_TRACE'));
   DesktopWindowRenderTelemetry.install(
     enabled: environment.flag('DENIAL_RENDER_AUDIT'),
@@ -247,6 +214,7 @@ Future<void> runDenialShell({
   if (unlockView == null) {
     await readHome();
   }
+  installShellPieceFallback();
   // One scope for the whole process, the unlock view's and then the shell's:
   // providers such as authentication own process-wide platform channels, and
   // a second scope's providers would lose theirs when the first one goes.
@@ -283,7 +251,7 @@ final class _HomeContent {
 
 /// Shows the unlock view until the PIN unlocked the home, then reads the
 /// home and shows the shell in the same scope.
-class _EncryptedHomeGate extends StatefulWidget {
+class _EncryptedHomeGate extends ConsumerStatefulWidget {
   const _EncryptedHomeGate({
     required this.unlockView,
     required this.readHome,
@@ -295,10 +263,10 @@ class _EncryptedHomeGate extends StatefulWidget {
   final Widget shell;
 
   @override
-  State<_EncryptedHomeGate> createState() => _EncryptedHomeGateState();
+  ConsumerState<_EncryptedHomeGate> createState() => _EncryptedHomeGateState();
 }
 
-class _EncryptedHomeGateState extends State<_EncryptedHomeGate> {
+class _EncryptedHomeGateState extends ConsumerState<_EncryptedHomeGate> {
   bool _unlocked = false;
   bool _reading = false;
 
@@ -309,7 +277,21 @@ class _EncryptedHomeGateState extends State<_EncryptedHomeGate> {
     if (mounted) setState(() => _unlocked = true);
   }
 
+  /// deniald keeps the screen off after a wake until the locked picture is
+  /// laid out. The shell's secure stage answers that; here it is not built yet.
+  void _answerLockFrame(int token) {
+    if (token == 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_unlocked) {
+        unawaited(ref.read(lockFrameRequestProvider.notifier).laidOut(token));
+      }
+    });
+  }
+
   @override
-  Widget build(BuildContext context) =>
-      _unlocked ? widget.shell : widget.unlockView(() => unawaited(_unlock()));
+  Widget build(BuildContext context) {
+    if (_unlocked) return widget.shell;
+    _answerLockFrame(ref.watch(lockFrameRequestProvider));
+    return widget.unlockView(() => unawaited(_unlock()));
+  }
 }

@@ -355,17 +355,17 @@ impl FlutterGlHandler {
         let scene = crate::output_color::scene_encoding();
         let mut frame_indices: Option<HashMap<i64, usize>> = None;
         // Incremental and frozen windows omit `frame.presentation` (retaining
-        // the slot's last presentation). Snapshot any non-crop retained layer
-        // presentations before locking `native_clients` so lock ordering stays
-        // strictly flat.
-        let retained_non_crop = {
+        // the slot's last presentation). Snapshot the retained layers with a
+        // non-crop presentation, and those with converted colors, before
+        // locking `native_clients` so lock ordering stays strictly flat.
+        let (retained_non_crop, retained_converted) = {
             let mut need_retained = false;
             for window in windows.iter() {
                 if window.content_kind != wire::WindowContentKind::SurfaceTree {
                     continue;
                 }
                 let indices = frame_indices.get_or_insert_with(|| {
-                    let mut map = HashMap::with_capacity(frames.len());
+                    let mut map = map_with_capacity(frames.len());
                     for (index, frame) in frames.iter().enumerate() {
                         map.entry(frame.texture_id).or_insert(index);
                     }
@@ -384,21 +384,24 @@ impl FlutterGlHandler {
             }
             if need_retained {
                 let sources = lock(&self.external_texture_sources);
-                let mut map = HashSet::new();
+                let mut non_crop = HashSet::default();
+                let mut converted = HashSet::default();
                 for (&id, slot) in sources.iter() {
-                    if !reproduces_presentation(slot.desired_presentation())
-                        || slot
-                            .current
-                            .as_ref()
-                            .and_then(ExternalTextureSource::color)
-                            .is_some_and(|color| color.needs_pass(scene))
+                    if !reproduces_presentation(slot.desired_presentation()) {
+                        non_crop.insert(id);
+                    }
+                    if slot
+                        .current
+                        .as_ref()
+                        .and_then(ExternalTextureSource::color)
+                        .is_some_and(|color| color.needs_pass(scene))
                     {
-                        map.insert(id);
+                        converted.insert(id);
                     }
                 }
-                map
+                (non_crop, converted)
             } else {
-                HashSet::new()
+                (HashSet::default(), HashSet::default())
             }
         };
         let mut state = lock(&self.native_clients);
@@ -437,14 +440,17 @@ impl FlutterGlHandler {
                 continue;
             }
             let frame_indices = frame_indices.get_or_insert_with(|| {
-                let mut map = HashMap::with_capacity(frames.len());
+                let mut map = map_with_capacity(frames.len());
                 for (index, frame) in frames.iter().enumerate() {
                     map.entry(frame.texture_id).or_insert(index);
                 }
                 map
             });
-            // The pass maps crops only and copies pixels as they are: other
-            // canvases and converted pixels need the engine.
+            // Stagecraft converts each layer as it draws the window from them;
+            // a merged image holds pixels as they are.
+            let converts = self.composer_layered && plan.layers.len() <= LAYERED_DRAW_LIMIT;
+            // Both map crops only: the engine draws other canvases, and the
+            // converted pixels a merge cannot.
             if plan.layers.iter().any(|layer| {
                 match frame_indices
                     .get(&layer.texture_id)
@@ -456,9 +462,13 @@ impl FlutterGlHandler {
                             None => retained_non_crop.contains(&layer.texture_id),
                         };
                         bad_presentation
-                            || frame.color().is_some_and(|color| color.needs_pass(scene))
+                            || !converts
+                                && frame.color().is_some_and(|color| color.needs_pass(scene))
                     }
-                    None => retained_non_crop.contains(&layer.texture_id),
+                    None => {
+                        retained_non_crop.contains(&layer.texture_id)
+                            || !converts && retained_converted.contains(&layer.texture_id)
+                    }
                 }
             }) {
                 continue;
@@ -664,10 +674,13 @@ impl FlutterGlHandler {
     }
     /// The plans of the native windows among `texture_ids`: None for one
     /// whose plan changed since its damage was last given, which changed
-    /// whole.
+    /// whole. When `consume` is false, `damage_revisions` is inspected without
+    /// advancing it so a declined retained replay leaves state intact for the
+    /// immediate Flutter fallback.
     pub(super) fn native_window_plans(
         &self,
         texture_ids: &[i64],
+        consume: bool,
     ) -> Vec<(i64, Option<Arc<VersionedWindowPlan>>)> {
         if !texture_ids.iter().any(|&id| id >= (1_i64 << 62)) {
             return Vec::new();
@@ -678,7 +691,11 @@ impl FlutterGlHandler {
             .iter()
             .filter_map(|texture_id| {
                 let plan = state.registry.get(*texture_id)?;
-                let previous = state.damage_revisions.insert(*texture_id, plan.revision);
+                let previous = if consume {
+                    state.damage_revisions.insert(*texture_id, plan.revision)
+                } else {
+                    state.damage_revisions.get(texture_id).copied()
+                };
                 Some((
                     *texture_id,
                     (previous == Some(plan.revision)).then_some(plan),
@@ -1006,6 +1023,7 @@ impl FlutterGlHandler {
                     placement,
                     sampled,
                     look: None,
+                    unseen: Vec::new(),
                 });
             }
             let color = sampled.source.color();
@@ -1074,6 +1092,7 @@ impl FlutterGlHandler {
                 placement,
                 sampled,
                 look: None,
+                unseen: Vec::new(),
             });
         }
         let plan = lock(&self.native_clients)
@@ -1121,11 +1140,19 @@ impl FlutterGlHandler {
         if drawn_count == 0 {
             return Err("replay native window has no layers");
         }
-        // If any covered subsurface also holds a current buffer, fall back to
-        // Flutter so its sample/feedback credit stays exact.
+        let mut unseen = Vec::new();
         for index in 0..count {
-            if !drawn[index] && slots[index].is_some() {
-                return Err("replay native window has covered subsurface");
+            if !drawn[index]
+                && let Some(slot) = slots[index]
+                && let Some(source) = slot.current.clone()
+            {
+                // A covered or transparent-placeholder subsurface waits for no
+                // sample: credit its buffer once the replayed frame presents.
+                unseen.push(SampledClient {
+                    texture_id: shown.layers[index].texture_id,
+                    generation: source.generation(),
+                    source,
+                });
             }
         }
         if drawn_count == 1
@@ -1162,12 +1189,12 @@ impl FlutterGlHandler {
                     generation: source.generation(),
                     source,
                 },
+                unseen,
             });
         }
         if !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT {
             return Err("replay native window requires multiple layers");
         }
-        let scene = crate::output_color::scene_encoding();
         let size = (shown.width, shown.height);
         let mut layers = Vec::with_capacity(drawn_count);
         for index in 0..count {
@@ -1191,11 +1218,6 @@ impl FlutterGlHandler {
             }
             if !reproduces_presentation(&slot.presentation) {
                 return Err("replay native window presentation");
-            }
-            if source.color().is_some_and(|color| {
-                color.transform(scene).is_some() || color.alpha != Default::default()
-            }) {
-                return Err("replay native window color conversion");
             }
             let layer = &shown.layers[index];
             let source_rect = layer.source;
@@ -1252,7 +1274,7 @@ impl FlutterGlHandler {
                 app: self.texture_app(texture_id),
                 size,
                 layers,
-                unseen: Vec::new(),
+                unseen,
             },
             look: self.app_look(texture_id),
         })
@@ -1318,27 +1340,44 @@ impl FlutterGlHandler {
                 let source = source.clone();
                 let (width, height) = source.pixel_size();
                 let presentation = shown.presentation_for_buffer([width, height]);
-                let mut covered = Vec::new();
+                let mut unseen = Vec::new();
                 for index in 0..count {
                     if !drawn[index]
                         && let Some(slot) = slots[index]
-                        && let Some(covered_source) = slot.current.as_ref()
+                        && let Some(covered_source) = slot.current.clone()
                     {
-                        covered.push(NativeInputSample {
+                        unseen.push(SampledClient {
                             texture_id: shown.layers[index].texture_id,
                             generation: covered_source.generation(),
-                            feedback: covered_source.feedback(),
+                            source: covered_source,
                         });
                     }
                 }
                 drop(sources);
-                // Nothing reads the buffers it covers: they are shown as far as
-                // they can be.
-                self.finish_native_samples(covered);
                 let grade = self.composer_grade(texture_id, &source);
-                return self.composer_sampled(input, source, presentation.as_ref(), grade, bounds);
+                let mut client =
+                    self.composer_sampled(input, source, presentation.as_ref(), grade, bounds)?;
+                if let Client::Image {
+                    unseen: ref mut slot_unseen,
+                    ..
+                } = client
+                {
+                    *slot_unseen = unseen;
+                } else {
+                    let covered = unseen
+                        .into_iter()
+                        .map(|sample| NativeInputSample {
+                            texture_id: sample.texture_id,
+                            generation: sample.generation,
+                            feedback: sample.source.feedback(),
+                        })
+                        .collect();
+                    // Nothing reads the buffers it covers: they are shown as far as
+                    // they can be.
+                    self.finish_native_samples(covered);
+                }
+                return Ok(client);
             }
-            let scene = crate::output_color::scene_encoding();
             let size = (shown.width, shown.height);
             let needs_history = !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT;
             let mut layers = Vec::with_capacity(drawn_count);
@@ -1378,11 +1417,6 @@ impl FlutterGlHandler {
                         .ok_or("native window presentation")?,
                     ..layer.clone()
                 };
-                if source.color().is_some_and(|color| {
-                    color.transform(scene).is_some() || color.alpha != Default::default()
-                }) {
-                    return Err("color conversion");
-                }
                 let buffer = match &source {
                     ExternalTextureSource::Dmabuf { dmabuf, .. } => {
                         [dmabuf.width() as u32, dmabuf.height() as u32]
@@ -1476,7 +1510,6 @@ impl FlutterGlHandler {
         if presented.layers.len() != inputs.len() {
             return Err("native window inputs");
         }
-        let scene = crate::output_color::scene_encoding();
         let size = (presented.width, presented.height);
         let mut layers = Vec::with_capacity(inputs.len());
         // A covered layer waits for no sample: its buffer counts as shown.
@@ -1491,11 +1524,6 @@ impl FlutterGlHandler {
         let mut histories = histories.into_iter();
         for (layer, (input_id, source)) in presented.layers.iter().zip(inputs) {
             let history = histories.next().unwrap_or_default();
-            if source.color().is_some_and(|color| {
-                color.transform(scene).is_some() || color.alpha != Default::default()
-            }) {
-                return Err("color conversion");
-            }
             let buffer = match &source {
                 ExternalTextureSource::Dmabuf { dmabuf, .. } => {
                     [dmabuf.width() as u32, dmabuf.height() as u32]

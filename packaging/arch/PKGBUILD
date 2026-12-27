@@ -45,7 +45,6 @@ depends=(
   'xdg-desktop-portal-gtk'
   'xdg-desktop-portal-wlr'
   'xorg-xwayland'
-  'zenity'
 )
 optdepends=(
   'fprintd: fingerprint unlock and enrollment'
@@ -75,7 +74,6 @@ source=(
   'denial-session'
   "denial-session.target::file://$startdir/../denial-session.target"
   "denial-suspend-mode::file://$startdir/../denial-suspend-mode"
-  "denial-fingerprint.rules::file://$startdir/../denial-fingerprint.rules"
   "denial-protect-session::file://$startdir/../denial-protect-session"
   "denial-protect@.service::file://$startdir/../denial-protect@.service"
   "denial-protect.rules::file://$startdir/../denial-protect.rules"
@@ -93,19 +91,18 @@ sha256sums=(
   '6377995ff92fd1d76a06f2ac52a4e60deab2dc4691c3acf559cd726b242418db'
   '8b1c2b2dfa189319666cf4aaefa0c1cceab8940e795240baf2201f4e04bb0a84'
   '57c146e3579dd87e12c332a180cca32c17602c823fcd39767a7c737f2688fc71'
-  'd48446ddc4b6e040c3b76b8a3b3cee63cb1faaa5e81c4d13b0960b310f04cde7'
   'f91cd64ddc1dcb0532daf25b068a22557b132d4fba29917ce055e292b0a9b901'
   'e761dc694c39813cb928ab506a0aa8023d36b264838395ba6ca40f06e7e79bb5'
   'd81aee0d0318c1fee1839bd13922b71ea13634992ccb86eb826d77fb9973540e'
   'b4fa50a715fdf36737a72241596c307534cb8665d42b8a947b28df54ab04a0b1'
   '9a4477c16204866a7b26d5b18c2a334c209b190c44cfc5e4f29e981afabfcbd1'
   '973caac284f005afae67cc493045294565939e613afc71e011c2c6dbac2a1d2a'
-  '032bd358c98ce737b80e5831f3678a4d074e6e1befb7be539da2b1a9522b3dc9'
+  '208a01a3932d902a115f11b030968be4be660529937467e35d1a5d9e028a2b67'
   'dcc77f0ceb2f5fb936ad54169d910a8728a5837ca2f48f9b1593829d71942c71'
   '4a60d3ff767caf9d84c1a35b0d76d04e9e135cbabc384d1daac3f358398760de'
   '7b7e463f4156ded01e5dde1cefd288c0798cb06299e79aba29732fbdbd743524'
   '09d3650e6d210e4e484de601be5c07c3ebb1db7e5c0a8ddaba6d475ec8eb587e'
-  'c555e40d258c9875ba70266084bd373983534abf769be872398f25a60462052f'
+  'd0a3d776bd331861e3fc41292685d13d604b11973f51755a5e29146c014df711'
 )
 
 package() {
@@ -219,8 +216,6 @@ package() {
     "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service"
   install -Dm644 "$srcdir/xdg-desktop-portal-wlr-Denial" \
     "$pkgdir/etc/xdg/xdg-desktop-portal-wlr/Denial"
-  install -Dm644 "$srcdir/denial-fingerprint.rules" \
-    "$pkgdir/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules"
   install -Dm755 "$srcdir/denial-protect-session" \
     "$pkgdir/usr/lib/denial/denial-protect-session"
   install -Dm644 "$srcdir/denial-protect@.service" \

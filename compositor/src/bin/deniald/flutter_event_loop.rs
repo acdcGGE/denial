@@ -222,9 +222,38 @@ fn process_flutter_event_batch(
     if events.home_unlock_pending {
         read_unlocked_home(runtime, events);
     }
+    if let Some(request) = runtime.take_lock_camera_request() {
+        serve_lock_camera_request(runtime, events, request);
+    }
     wayland_frontend::synchronize_over_lock_window(events);
+    runtime.publish_lock_camera(events.lock_camera.packet())?;
     synchronize_flutter_window_commands(runtime, events)?;
     Ok(())
+}
+
+/// The shell asks for the camera over the lock screen, or left it.
+fn serve_lock_camera_request(
+    runtime: &flutter_runtime::FlutterRuntime,
+    events: &mut RuntimeState,
+    request: lock_camera::Request,
+) {
+    if request == lock_camera::Request::Leave {
+        wayland_frontend::leave_lock_camera(events);
+        return;
+    }
+    let allowed = events.lock_camera_allowed();
+    let open = events
+        .wayland
+        .as_ref()
+        .is_some_and(|frontend| frontend.lock_camera_window(&events.lock_camera).is_some());
+    let Some(report) = events.lock_camera.open(Instant::now(), allowed, open) else {
+        return;
+    };
+    let app = events.frontend().settings.camera_app().to_owned();
+    if let Err(error) = runtime.start_lock_camera(app, report) {
+        warn!(%error, "could not start the camera for the lock screen");
+        events.lock_camera.refuse();
+    }
 }
 
 fn dispatch_when_background_slice_expires(
@@ -379,7 +408,7 @@ impl Session<'_, '_> {
 
     fn install_pending_ready_fence_watches(&mut self) -> Result<(), Box<dyn Error>> {
         for watch in self.scheduler.drain_ready_fence_watches() {
-            install_ready_fence_watch(self.event_loop, watch)?;
+            install_ready_fence_watch(self.event_loop, &mut self.events, watch)?;
         }
         Ok(())
     }
@@ -412,7 +441,7 @@ impl Session<'_, '_> {
             events,
         )?;
         for watch in scheduler.drain_ready_fence_watches() {
-            install_ready_fence_watch(event_loop, watch)?;
+            install_ready_fence_watch(event_loop, events, watch)?;
         }
         let now = Instant::now();
         let timeout = deadline.map_or(Duration::from_millis(50), |deadline| {
@@ -616,6 +645,7 @@ impl Session<'_, '_> {
             self.synchronize_sensors();
             self.apply_pending_lid_position();
             self.apply_phone_screen_setting();
+            self.adopt_unlocked_home();
             self.expire_output_confirmation(iteration_now);
             let current_output_snapshot = self.publish_output_control_updates()?;
             if let Some(reason) = self.events.lifecycle.shutdown_reason() {
@@ -931,6 +961,7 @@ impl Session<'_, '_> {
                 .into_iter()
                 .chain(self.flutter_launcher.ui_development_deadline(now))
                 .chain(self.events.night_light.deadline(now))
+                .chain(self.events.lock_camera.deadline())
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
             }
@@ -1079,7 +1110,7 @@ impl Session<'_, '_> {
                 return;
             }
             for watch in scheduler.drain_ready_fence_watches() {
-                if let Err(error) = install_ready_fence_watch(event_loop, watch) {
+                if let Err(error) = install_ready_fence_watch(event_loop, events, watch) {
                     warn!(%error, "could not install ready-fence watch during shutdown");
                     drm.pause();
                     return;

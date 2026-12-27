@@ -251,15 +251,65 @@ fn motif_asks_frameless(decorations: Option<MwmDecorationsHint>) -> bool {
     })
 }
 
-/// An X11 window that asks for no frame at all and draws with alpha draws
-/// its own shape (a transparent bar, a widget), so Denial's frame would
-/// outline its transparent area. An opaque one, as Steam's, keeps the frame
-/// without its title bar.
+/// A bar or widget that asks for no frame at all and draws with alpha draws
+/// its own shape, so Denial's frame would outline its transparent area. An
+/// ordinary application window keeps the frame without its title bar, also
+/// when its buffer has alpha, as Steam's main window does.
 #[cfg(feature = "xwayland")]
 #[derive(Default)]
 struct X11OwnShape {
     asks_frameless: Cell<bool>,
     alpha: Cell<bool>,
+    /// The client itself asked to stay above; `_NET_WM_STATE_ABOVE` alone may
+    /// be the user's pin, which must not take a frame away.
+    asks_above: Cell<bool>,
+    shown: Cell<bool>,
+}
+
+/// Whether an X11 window presents itself as a bar or a widget rather than as
+/// an application window.
+#[cfg(feature = "xwayland")]
+fn x11_is_widget(window_type: Option<WmWindowType>, asks_above: bool, skips_taskbar: bool) -> bool {
+    asks_above
+        || skips_taskbar
+        || matches!(
+            window_type,
+            Some(
+                WmWindowType::Desktop
+                    | WmWindowType::Dock
+                    | WmWindowType::Splash
+                    | WmWindowType::Toolbar
+                    | WmWindowType::Utility
+            )
+        )
+}
+
+/// Whether an X11 window's type alone says it has no frame.
+#[cfg(feature = "xwayland")]
+fn x11_type_is_frameless(window_type: Option<WmWindowType>) -> bool {
+    matches!(window_type, Some(WmWindowType::Dock | WmWindowType::Splash))
+}
+
+/// Notes the client's own request to stay above or not. True when it changed.
+#[cfg(feature = "xwayland")]
+pub(super) fn note_x11_asks_above(surface: &X11Surface, above: bool) -> bool {
+    let data = surface.user_data();
+    data.insert_if_missing(X11OwnShape::default);
+    data.get::<X11OwnShape>()
+        .is_some_and(|shape| shape.asks_above.replace(above) != above)
+}
+
+/// The window is shown for the first time: until now only the client can have
+/// set its state, so staying above is its own wish.
+#[cfg(feature = "xwayland")]
+pub(super) fn note_x11_first_shown(surface: &X11Surface) {
+    let data = surface.user_data();
+    data.insert_if_missing(X11OwnShape::default);
+    if let Some(shape) = data.get::<X11OwnShape>()
+        && !shape.shown.replace(true)
+    {
+        shape.asks_above.set(surface.is_above());
+    }
 }
 
 /// Reads the window's Motif hint and the buffer it shows again, after the
@@ -344,7 +394,15 @@ fn x11_draws_own_shape(surface: &X11Surface) -> bool {
     surface
         .user_data()
         .get::<X11OwnShape>()
-        .is_some_and(|shape| shape.asks_frameless.get() && shape.alpha.get())
+        .is_some_and(|shape| {
+            shape.asks_frameless.get()
+                && shape.alpha.get()
+                && x11_is_widget(
+                    surface.window_type(),
+                    shape.asks_above.get(),
+                    surface.is_skip_taskbar(),
+                )
+        })
 }
 
 #[cfg(feature = "xwayland")]
@@ -421,10 +479,8 @@ impl<'a> ManagedWindow<'a> {
                                 toplevel_client_window_state(&attributes)
                             })
                             .unwrap_or_default();
-                        let client_title_bar = states
-                            .data_map
-                            .get::<ClientTitleBar>()
-                            .is_some_and(|draws| draws.0.load(Ordering::Relaxed));
+                        let client_title_bar =
+                            client_draws_title_bar(states.data_map.get::<ClientTitleBar>());
                         (minimum_size, maximum_size, client_state, client_title_bar)
                     });
                 ManagedWindowFacts {
@@ -463,14 +519,16 @@ impl<'a> ManagedWindow<'a> {
                         resizing: false,
                     },
                     // Motif hints take only Denial's title bar away
-                    // (`client_title_bar`), except from a window that draws
-                    // its own shape. Protocol-level popups and override-redirect surfaces are
+                    // (`client_title_bar`), except from a bar or widget that
+                    // draws its own shape. Docks and splash screens have no
+                    // frame at all. Protocol-level popups and override-redirect surfaces are
                     // excluded from the managed toplevel frame, and so is a
                     // window that lets clicks through part of its rectangle:
                     // a frame around a desktop pet's transparent area would
                     // float on the screen.
                     server_side_decorated: !surface.is_override_redirect()
                         && !protocol_popup
+                        && !x11_type_is_frameless(surface.window_type())
                         && !x11_click_through(surface)
                         && !x11_draws_own_shape(surface),
                     client_title_bar: motif_hides_title_bar(surface.motif_hints().decorations),
@@ -1007,9 +1065,17 @@ pub(super) fn toplevel_has_state(
 }
 
 /// Whether the client draws its own title bar, as it asked with
-/// xdg-decoration (`set_client_title_bar`).
+/// xdg-decoration (`set_client_title_bar`). Absent while the client has not
+/// used xdg-decoration for the window.
 #[derive(Default)]
 struct ClientTitleBar(AtomicBool);
+
+/// Whether a window's client draws its own title bar. By xdg-decoration, a
+/// client that negotiates nothing keeps decorating itself: GTK, and Firefox
+/// with it, does not speak the protocol and draws its own.
+fn client_draws_title_bar(negotiated: Option<&ClientTitleBar>) -> bool {
+    negotiated.is_none_or(|draws| draws.0.load(Ordering::Relaxed))
+}
 
 pub(super) fn set_client_title_bar(surface: &ToplevelSurface, draws: bool) {
     with_states(surface.wl_surface(), |states| {
@@ -1025,6 +1091,14 @@ pub(super) fn set_client_title_bar(surface: &ToplevelSurface, draws: bool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_client_that_negotiates_no_decoration_draws_its_title_bar() {
+        assert!(client_draws_title_bar(None));
+        let negotiated = |draws| ClientTitleBar(AtomicBool::new(draws));
+        assert!(client_draws_title_bar(Some(&negotiated(true))));
+        assert!(!client_draws_title_bar(Some(&negotiated(false))));
+    }
+
     #[cfg(feature = "xwayland")]
     #[test]
     fn only_a_hint_without_border_and_title_asks_for_no_frame() {
@@ -1037,6 +1111,29 @@ mod tests {
         assert!(!motif_asks_frameless(Some(Hint::BORDER)));
         assert!(!motif_asks_frameless(Some(Hint::ALL | Hint::TITLE)));
         assert!(!motif_asks_frameless(Some(Hint::ALL)));
+    }
+
+    #[cfg(feature = "xwayland")]
+    #[test]
+    fn an_application_window_is_no_widget() {
+        // Steam's main window: normal, not above, in the taskbar.
+        assert!(!x11_is_widget(Some(WmWindowType::Normal), false, false));
+        assert!(!x11_is_widget(None, false, false));
+        assert!(!x11_is_widget(Some(WmWindowType::Dialog), false, false));
+        assert!(x11_is_widget(Some(WmWindowType::Normal), true, false));
+        assert!(x11_is_widget(Some(WmWindowType::Normal), false, true));
+        assert!(x11_is_widget(Some(WmWindowType::Dock), false, false));
+    }
+
+    #[cfg(feature = "xwayland")]
+    #[test]
+    fn only_docks_and_splash_screens_are_frameless_by_type() {
+        assert!(x11_type_is_frameless(Some(WmWindowType::Dock)));
+        assert!(x11_type_is_frameless(Some(WmWindowType::Splash)));
+        assert!(!x11_type_is_frameless(Some(WmWindowType::Normal)));
+        assert!(!x11_type_is_frameless(Some(WmWindowType::Dialog)));
+        assert!(!x11_type_is_frameless(Some(WmWindowType::Utility)));
+        assert!(!x11_type_is_frameless(None));
     }
 
     #[test]
