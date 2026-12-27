@@ -276,8 +276,6 @@ stage_denial() {
   install -Dm644 "$ARCHIVE/outputs.conf" "$root/etc/denial/outputs.conf"
   install -Dm644 "$ARCHIVE/session.conf" "$root/etc/denial/session.conf"
   install -Dm644 "$DENIAL_ROOT/packaging/geoclue-denial.conf" "$root/etc/geoclue/conf.d/90-denial.conf"
-  install -Dm644 "$DENIAL_ROOT/packaging/denial-fingerprint.rules" \
-    "$root/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules"
 
   install -Dm644 "$DENIAL_ROOT/README.md" "$root/usr/share/doc/denial/README.md"
   install -Dm644 "$DENIAL_ROOT/packages/denial_flutter_sdk/assets/wallpapers/ATTRIBUTION.md" \
