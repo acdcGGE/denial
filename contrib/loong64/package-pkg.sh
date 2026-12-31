@@ -247,9 +247,10 @@ stage_denial() {
     "$root/usr/share/licenses/denial/settings/LICENSE.md"
   install -Dm644 "$apps_src/README.md" \
     "$root/usr/share/licenses/denial/settings/README.md"
-  for license in Apache-2.0 CC-BY-SA-4.0 GPL-3.0-only; do
-    install -Dm644 "$apps_src/LICENSES/$license.txt" \
-      "$root/usr/share/licenses/denial/settings/LICENSES/$license.txt"
+  for license in "$apps_src"/LICENSES/*.txt; do
+    [ -f "$license" ] || die "denial-apps 缺少 LICENSES/*.txt"
+    install -Dm644 "$license" \
+      "$root/usr/share/licenses/denial/settings/LICENSES/$(basename "$license")"
   done
 
   # 插件管理器命令：Rust 程序，与安装元数据同目录；设备端编译器套件在
