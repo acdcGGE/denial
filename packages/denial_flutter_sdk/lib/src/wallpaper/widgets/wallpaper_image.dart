@@ -26,6 +26,13 @@ ImageProvider<Object> wallpaperImageProvider(
   );
 }
 
+/// The size a screen of [screenPixelSize] decodes its wallpaper at: zoomed in
+/// steps of a half, so a zoom being changed decodes the picture again only now
+/// and then.
+@internal
+Size wallpaperDecodeSize(Size screenPixelSize, double zoom) =>
+    screenPixelSize * ((zoom * 2).ceil() / 2);
+
 @immutable
 class _WallpaperImageCacheUse {
   const _WallpaperImageCacheUse(this.provider, this.configuration);
@@ -155,11 +162,14 @@ class ScreenWallpaperKey {
 @internal
 Future<ui.Image> drawScreenWallpaper(
   ui.Image source,
-  ScreenWallpaperKey key,
-) async {
+  ScreenWallpaperKey key, {
+  Color backgroundColor = const Color(0xFF000000),
+}) async {
   final screen = Size(key.width.toDouble(), key.height.toDouble());
   final recorder = ui.PictureRecorder();
-  Canvas(recorder).drawImageRect(
+  final canvas = Canvas(recorder);
+  canvas.drawColor(backgroundColor.withValues(alpha: 1.0), BlendMode.src);
+  canvas.drawImageRect(
     source,
     wallpaperSourceRect(
       imageSize: Size(source.width.toDouble(), source.height.toDouble()),

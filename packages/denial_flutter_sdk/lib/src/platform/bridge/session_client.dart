@@ -18,9 +18,11 @@ final class BridgeSessionClient {
   static const String _hapticsChannel = 'denial/haptics';
   static const String _idlePolicyChannel = 'denial/idle_policy';
   static const String displayPowerChannel = 'denial/display_power';
+  static const String stayAwakeChannel = 'denial/stay_awake';
   static const int _powerMenuRequest = 3;
   static const int _sessionEnding = 4;
   static const String _systemCommandChannel = 'denial/system_command';
+  static const String launchEndChannel = 'denial/launch_end';
   static const String ambientDisplayChannel = 'denial/ambient_display';
   static const int _ambientEnter = 1;
   static const int _ambientLeave = 2;
@@ -56,10 +58,14 @@ final class BridgeSessionClient {
       StreamController<DenialUiDevelopmentState>.broadcast(sync: true);
   final StreamController<bool> _ambientDisplay =
       StreamController<bool>.broadcast(sync: true);
+  final StreamController<bool> _stayAwakeChanges =
+      StreamController<bool>.broadcast(sync: true);
   final StreamController<void> _powerMenuRequests =
       StreamController<void>.broadcast(sync: true);
   final StreamController<void> _sessionEndings =
       StreamController<void>.broadcast(sync: true);
+  final StreamController<({int requestId, bool failed})> _launchEnds =
+      StreamController<({int requestId, bool failed})>.broadcast(sync: true);
   final DenialUiDevelopmentProtocol _uiDevelopmentProtocol =
       DenialUiDevelopmentProtocol();
 
@@ -127,6 +133,29 @@ final class BridgeSessionClient {
     _context.platform
         .send(displayPowerChannel, data)
         ?.catchError((Object _) => null);
+  }
+
+  /// Whether the user keeps the screen on, unlocked and the system awake, as
+  /// Denial last said. Denial ends it when the session locks or the user
+  /// turns the screen off.
+  bool get stayAwake => _stayAwake;
+  bool _stayAwake = false;
+  Stream<bool> get stayAwakeChanges => _stayAwakeChanges.stream;
+
+  /// Asks Denial for that, or to stop; [stayAwakeChanges] tells the answer.
+  void requestStayAwake(bool hold) {
+    _context.platform
+        .send(stayAwakeChannel, ByteData(1)..setUint8(0, hold ? 1 : 0))
+        ?.catchError((Object _) => null);
+  }
+
+  Future<ByteData?> handleStayAwake(ByteData? data) async {
+    if (data == null || data.lengthInBytes != 1 || _stayAwakeChanges.isClosed) {
+      return null;
+    }
+    _stayAwake = data.getUint8(0) == 1;
+    _stayAwakeChanges.add(_stayAwake);
+    return null;
   }
 
   /// True when the panel is about to keep only the always-on picture lit,
@@ -362,6 +391,21 @@ final class BridgeSessionClient {
     );
   }
 
+  /// Launches that ended before their window came: [launchApplication]'s
+  /// request id, and whether the program failed.
+  Stream<({int requestId, bool failed})> get launchEnds => _launchEnds.stream;
+
+  Future<ByteData?> handleLaunchEnd(ByteData? data) async {
+    if (data == null || data.lengthInBytes != 9 || _launchEnds.isClosed) {
+      return null;
+    }
+    _launchEnds.add((
+      requestId: data.getUint64(0, Endian.little),
+      failed: data.getUint8(8) == 1,
+    ));
+    return null;
+  }
+
   bool takeScreenshot() => _sendSystemCommand(_takeScreenshotCommand);
 
   bool screenshotPrepared(int requestId) =>
@@ -508,7 +552,9 @@ final class BridgeSessionClient {
   void dispose() {
     unawaited(_uiDevelopmentStates.close());
     unawaited(_ambientDisplay.close());
+    unawaited(_stayAwakeChanges.close());
     unawaited(_powerMenuRequests.close());
     unawaited(_sessionEndings.close());
+    unawaited(_launchEnds.close());
   }
 }

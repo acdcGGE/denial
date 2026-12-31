@@ -2,8 +2,9 @@ use super::super::render_audit_enabled;
 use super::focus::request_keyboard_focus;
 use super::managed_window::{ManagedWindow, set_client_title_bar};
 use super::window_management::{
-    ManagedClientStateRequest, activate_window, apply_managed_client_state_request,
-    deferred_move_restore, managed_client_grab_allowed, managed_client_move_grab_allowed,
+    ManagedClientStateRequest, activate_window_on_its_workspace,
+    apply_managed_client_state_request, deferred_move_restore, managed_client_grab_allowed,
+    managed_client_move_grab_allowed,
 };
 use super::window_management::{
     activate_topmost_window, apply_managed_minimize, queue_client_window_placement_for_monitor,
@@ -1451,11 +1452,7 @@ impl CompositorHandler for RuntimeState {
             crate::client_release::replace(surface, attached_release);
         }
         signal_unclaimed_release_point(surface);
-        if matches!(
-            self.frontend()
-                .cursor_status,
-            CursorImageStatus::Surface(ref cursor_surface) if cursor_surface == surface
-        ) {
+        if self.frontend().is_cursor_surface(surface) {
             with_states(surface, |states| {
                 let buffer_delta = states
                     .cached_state
@@ -1936,8 +1933,7 @@ impl SeatHandler for RuntimeState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        let frontend = self.frontend_mut();
-        frontend.update_tablet_cursor_image(image);
+        self.frontend_mut().update_cursor_image(image);
     }
 
     fn led_state_changed(
@@ -2022,8 +2018,7 @@ impl TabletSeatHandler for RuntimeState {
         _tool: &smithay::backend::input::TabletToolDescriptor,
         image: CursorImageStatus,
     ) {
-        let frontend = self.frontend_mut();
-        frontend.update_cursor_image(image);
+        self.frontend_mut().update_pen_cursor_image(image);
     }
 }
 
@@ -2368,11 +2363,9 @@ impl XdgShellHandler for RuntimeState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
-        let start_data = self
-            .frontend_mut()
-            .take_client_pointer_press(surface.wl_surface(), serial)
-            .or_else(|| checked_pointer_grab(&seat, surface.wl_surface(), serial));
-        let Some(start_data) = start_data else {
+        let Some(press) =
+            input::WindowPress::from_serial(self, &seat, surface.wl_surface(), serial)
+        else {
             warn!(
                 ?serial,
                 "rejected XDG move without a matching implicit grab"
@@ -2387,7 +2380,7 @@ impl XdgShellHandler for RuntimeState {
             )
         };
         if pending_restore.is_none() {
-            self.frontend_mut().queue_drag_position(start_data.location);
+            self.frontend_mut().queue_drag_position(press.location());
             let geometry = self.frontend().window_geometry_target(&window);
             queue_window_placement(
                 self,
@@ -2397,13 +2390,9 @@ impl XdgShellHandler for RuntimeState {
                 WindowPlacementChange::Move,
             );
         }
-        let pointer = seat.get_pointer().expect("seat has no pointer");
-        pointer.set_grab(
-            self,
-            MoveSurfaceGrab::new(start_data, window, initial_location, pending_restore),
-            serial,
-            Focus::Clear,
-        );
+        press.start_grab(self, serial, |start_data| {
+            MoveSurfaceGrab::new(start_data, window, initial_location, pending_restore)
+        });
         self.scene_sync.mark_dirty();
     }
 
@@ -2431,11 +2420,9 @@ impl XdgShellHandler for RuntimeState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
-        let start_data = self
-            .frontend_mut()
-            .take_client_pointer_press(surface.wl_surface(), serial)
-            .or_else(|| checked_pointer_grab(&seat, surface.wl_surface(), serial));
-        let Some(start_data) = start_data else {
+        let Some(press) =
+            input::WindowPress::from_serial(self, &seat, surface.wl_surface(), serial)
+        else {
             warn!(
                 ?serial,
                 "rejected XDG resize without a matching implicit grab"
@@ -2461,13 +2448,9 @@ impl XdgShellHandler for RuntimeState {
         }
         self.frontend()
             .prepare_window_interactive_resize(&window, initial_size, false);
-        let pointer = seat.get_pointer().expect("seat has no pointer");
-        pointer.set_grab(
-            self,
-            ResizeSurfaceGrab::new(start_data, window, edges, initial_location, initial_size),
-            serial,
-            Focus::Clear,
-        );
+        press.start_grab(self, serial, |start_data| {
+            ResizeSurfaceGrab::new(start_data, window, edges, initial_location, initial_size)
+        });
         self.scene_sync.mark_dirty();
     }
 
@@ -2707,12 +2690,10 @@ impl XdgActivationHandler for RuntimeState {
             if Seat::from_resource(&seat_resource) != Some(frontend.seat.clone()) {
                 return false;
             }
-            let keyboard_recent = frontend
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.last_enter())
-                .is_some_and(|last_enter| serial.is_no_older_than(&last_enter));
-            keyboard_recent
+            // The seat belongs to the client that asks.
+            seat_resource
+                .client()
+                .is_some_and(|client| frontend.client_in_use(&client, serial))
                 || frontend.widgets.accepts_activation_serial(
                     data.surface.as_ref(),
                     serial,
@@ -2764,7 +2745,7 @@ impl XdgActivationHandler for RuntimeState {
             if self.frontend_mut().set_wants_attention(&window, true) {
                 self.scene_sync.mark_dirty();
             }
-        } else if activate_window(self, &window, SERIAL_COUNTER.next_serial()) {
+        } else if activate_window_on_its_workspace(self, &window, SERIAL_COUNTER.next_serial()) {
             debug!(
                 app_id = ?data.app_id,
                 mobile_fallback = attention_only && window_on_phone && recent_phone_press,

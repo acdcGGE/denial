@@ -253,6 +253,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .transpose()?;
     if let Some(settings) = settings.as_mut() {
         settings.rotation_lock_supported = options.flutter_bundle.is_some();
+        settings.always_on_brightness_default = crate::ambient_display::default_brightness_level();
         if let Some(rotation) = settings.locked_sensor_rotation() {
             output_configuration.sensor_rotation = rotation;
         }
@@ -853,8 +854,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                 .as_ref()
                 .map(OutputControlServer::socket_path_os_string),
             options.work_area.clone(),
-            // A locked encrypted home opens only with the PIN.
-            options.start_locked || crate::authentication::home_key::locked(),
+            options.start_locked,
         )?)
     } else {
         None

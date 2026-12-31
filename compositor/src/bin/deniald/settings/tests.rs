@@ -1321,6 +1321,7 @@ fn new_documents_seed_mobile_quick_tiles_without_changing_existing_users() {
                     "builtin:brightness",
                     "builtin:volume",
                     "builtin:dnd",
+                    "builtin:silent",
                     "builtin:auto_rotate",
                     "builtin:screen_recording",
                     "builtin:airplane_mode",
@@ -1429,6 +1430,74 @@ fn always_on_picture_follows_the_document_and_only_lets_its_app_through() {
     let nobody = read(r#"{"alwaysOnContent":"app"}"#);
     assert!(!nobody.allows(""));
     assert!(!nobody.allows("org.example.Pet"));
+}
+
+#[test]
+fn always_on_brightness_setting_and_capability_metadata() {
+    let temporary = TemporaryDirectory::new("settings-always-on-brightness");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, br#"{"version":29}"#).unwrap();
+
+    // Unsupported by default: advertised as false, default omitted, setting unset.
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(manager.always_on_brightness(), None);
+    let doc = effective(&manager);
+    assert_eq!(doc["alwaysOnBrightnessSupported"], false);
+    assert!(doc.get("alwaysOnBrightnessDefault").is_none());
+
+    // Supported display advertises capability + normalized default without
+    // persisting either runtime metadata key on disk.
+    manager.always_on_brightness_default = Some(0.1618);
+    let doc = effective(&manager);
+    assert_eq!(doc["alwaysOnBrightnessSupported"], true);
+    assert_eq!(doc["alwaysOnBrightnessDefault"], 0.1618);
+
+    // Echoing document_json() back with lockScreen.alwaysOnBrightness set
+    // persists the user preference and strips the runtime metadata fields.
+    let mut update = doc.as_object().unwrap().clone();
+    update.insert(
+        "lockScreen".to_owned(),
+        serde_json::json!({"alwaysOnBrightness": 0.42}),
+    );
+    let prepared = manager
+        .prepare_shell_update(manager.revision(), &serde_json::to_string(&update).unwrap())
+        .unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.always_on_brightness(), Some(0.42));
+    let saved = on_disk(&manager);
+    assert_eq!(saved["lockScreen"]["alwaysOnBrightness"], 0.42);
+    assert!(saved.get("alwaysOnBrightnessSupported").is_none());
+    assert!(saved.get("alwaysOnBrightnessDefault").is_none());
+
+    // Clamping and invalid values on load (including legacy schema 29).
+    for (raw, expected) in [
+        (r#"{"version":29,"lockScreen":{"alwaysOnBrightness":0.0}}"#, Some(0.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":1.0}}"#, Some(1.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":-0.5}}"#, Some(0.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":2.5}}"#, Some(1.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":null}}"#, None),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":"bright"}}"#, None),
+    ] {
+        fs::write(&path, raw).unwrap();
+        let loaded = SettingsManager::load_path(path.clone()).unwrap();
+        assert_eq!(loaded.always_on_brightness(), expected, "{raw}");
+    }
+
+    // System defaults cannot forge runtime capability metadata.
+    let defaults_dir = TemporaryDirectory::new("settings-aod-brightness-defaults");
+    let (defaults_mgr, _) = defaults_manager(
+        &defaults_dir,
+        serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "alwaysOnBrightnessSupported": true,
+            "alwaysOnBrightnessDefault": 0.9,
+        }),
+        None,
+    );
+    let defaults_doc = effective(&defaults_mgr);
+    assert_eq!(defaults_doc["alwaysOnBrightnessSupported"], false);
+    assert!(defaults_doc.get("alwaysOnBrightnessDefault").is_none());
 }
 
 #[test]
@@ -1997,6 +2066,8 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
     assert_eq!(manager.notification_tone(), "");
     assert!((manager.notification_volume() - 0.6).abs() < 1e-6);
     assert!(!manager.do_not_disturb());
+    assert!(!manager.silent());
+    assert!((manager.notification_vibration() - 1.0).abs() < 1e-6);
 
     let tones = serde_json::json!({
         "ringtone": "/tones/Aurora.wav",
@@ -2004,6 +2075,8 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
         "notificationTone": "/tones/Bloom.wav",
         "alarmTone": "/tones/Horizon.wav",
         "notificationVolume": 0.25,
+        "notificationVibration": 0.4,
+        "silent": true,
         "vibrateForCalls": false
     });
     let document = shell_document(serde_json::json!({
@@ -2023,6 +2096,8 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
     assert_eq!(manager.notification_tone(), "/tones/Bloom.wav");
     assert!((manager.notification_volume() - 0.25).abs() < 1e-6);
     assert!(manager.do_not_disturb());
+    assert!(manager.silent());
+    assert!((manager.notification_vibration() - 0.4).abs() < 1e-6);
     assert!((manager.ringing_volume(Ringing::Call) - 0.5).abs() < 1e-6);
     for source in [
         serde_json::from_str::<Value>(&manager.document_json().unwrap()).unwrap(),
@@ -2068,4 +2143,52 @@ fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
     assert_eq!(lowest, 0.15);
     assert_eq!(manager.ringing_volume(Ringing::Alarm), 0.15);
     assert_eq!(manager.ringing_volume(Ringing::Call), 1.0);
+}
+
+#[test]
+fn off_workspace_frame_rate_defaults_clamps_disables_and_paces_cleanly() {
+    let temporary = TemporaryDirectory::new("settings-off-workspace-rate");
+    let (manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
+    assert_eq!(
+        manager.off_workspace_frame_rate(),
+        Some(DEFAULT_OFF_WORKSPACE_FRAME_RATE)
+    );
+
+    let (disabled, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({ "layout": { "offWorkspaceFrameRate": 0 } }),
+        None,
+    );
+    assert_eq!(disabled.off_workspace_frame_rate(), None);
+
+    let (clamped, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({ "layout": { "offWorkspaceFrameRate": 999 } }),
+        None,
+    );
+    assert_eq!(clamped.off_workspace_frame_rate(), Some(240));
+
+    let (custom, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({ "layout": { "offWorkspaceFrameRate": 15 } }),
+        None,
+    );
+    assert_eq!(custom.off_workspace_frame_rate(), Some(15));
+
+    // Disabled or output slower/equal to target does not throttle.
+    let hz60 = Duration::from_nanos(1_000_000_000 / 60);
+    let hz240 = Duration::from_nanos(1_000_000_000 / 240);
+    let hz30 = Duration::from_nanos(1_000_000_000 / 30);
+    assert_eq!(off_workspace_frame_interval(None, hz240), None);
+    assert_eq!(off_workspace_frame_interval(Some(30), hz30), None);
+
+    // 30 Hz on 60 Hz skips tick 1 (16.7 ms) and fires on tick 2 (33.3 ms).
+    let interval60 = off_workspace_frame_interval(Some(30), hz60).unwrap();
+    assert!(hz60 < interval60);
+    assert!(hz60 * 2 >= interval60);
+
+    // 30 Hz on 240 Hz skips ticks 1..7 and fires on tick 8 (33.3 ms).
+    let interval240 = off_workspace_frame_interval(Some(30), hz240).unwrap();
+    assert!(hz240 * 7 < interval240);
+    assert!(hz240 * 8 >= interval240);
 }

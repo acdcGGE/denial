@@ -8,9 +8,15 @@ pub(super) struct SleepTransitionState {
     blanking_outputs: BTreeSet<OutputId>,
     preparing: bool,
     delay_release_pending: bool,
+    /// How often the system had slept when this sleep was prepared.
+    sleeps_before: Option<u64>,
 }
 
 impl SleepTransitionState {
+    pub(super) fn preparing(&self) -> bool {
+        self.preparing
+    }
+
     fn prepare(
         &mut self,
         outputs: impl IntoIterator<Item = (OutputId, bool, Option<bool>)>,
@@ -93,6 +99,10 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
     match transition {
         system_controls::SleepTransition::Preparing => {
             ensure_session_locked(events);
+            events.end_stay_awake();
+            events
+                .ambient_display
+                .on_sleep_prepare(&mut events.output_power_requests);
             let outputs = scanouts
                 .iter()
                 .map(|scanout| {
@@ -107,6 +117,7 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
                 })
                 .collect::<Vec<_>>();
             let requests = events.sleep_transition.prepare(outputs);
+            events.sleep_transition.sleeps_before = sleeps();
             events.queue_idle_power_requests(requests);
             info!("queued display power-off before system sleep");
         }
@@ -117,11 +128,28 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
             // Opening the lid often ends the sleep, and some lid drivers report
             // no toggle on resume.
             events.lid.request_reading();
-            events.idle_policy.note_resume(Instant::now());
             let mobile_shell = events
                 .wayland
                 .as_ref()
                 .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell);
+            // A phone comes back dark, and the modem or a timer wakes it far
+            // more often than its user. A sleep that failed is not tried again
+            // so soon.
+            let slept = events
+                .sleep_transition
+                .sleeps_before
+                .take()
+                .zip(sleeps())
+                .is_some_and(|(before, now)| now > before);
+            let now = Instant::now();
+            events
+                .ambient_display
+                .on_sleep_resume(now, std::time::SystemTime::now());
+            events.idle_policy.note_resume_connected(
+                now,
+                mobile_shell && slept,
+                mobile_shell && slept && wireless_link_up(),
+            );
             let requests = events.sleep_transition.resume(!mobile_shell);
             if mobile_shell {
                 info!(
@@ -158,6 +186,30 @@ pub(super) fn release_sleep_delay_if_ready(scanouts: &[Scanout], events: &mut Ru
     } else {
         warn!("sleep preparation completed without a logind delay inhibitor");
     }
+}
+
+/// How often the system has slept since it started, a failed sleep not
+/// counted.
+fn sleeps() -> Option<u64> {
+    std::fs::read_to_string("/sys/power/suspend_stats/success")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether any Wi-Fi interface is up, as one is that stayed associated across
+/// sleep (WoWLAN).
+pub(super) fn wireless_link_up() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.join("wireless").exists()
+            && std::fs::read_to_string(path.join("operstate"))
+                .is_ok_and(|state| state.trim() == "up")
+    })
 }
 
 fn ensure_session_locked(events: &mut RuntimeState) {

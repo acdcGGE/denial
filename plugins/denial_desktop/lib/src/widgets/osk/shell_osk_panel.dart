@@ -154,7 +154,8 @@ class ShellOskSwipe {
 ///
 /// With [predictions] the panel shows suggestions for the word being typed
 /// above the keys, corrects a mistyped word when a space or punctuation
-/// follows it, and undoes that correction on the next Backspace.
+/// follows it, and undoes that correction on the next Backspace. Space
+/// tapped twice after a word ends the sentence: a full stop and one space.
 ///
 /// With [onSwipe] too, a finger that lands on a letter and travels past its
 /// neighbours swipes instead of typing: it leaves a trail in the accent
@@ -163,7 +164,8 @@ class ShellOskSwipe {
 /// Esc, Tab, Ctrl, Alt and the four arrows sit at the sides of a landscape
 /// panel, and in a row above the keys of a portrait one while [shortcuts];
 /// a key at the strip's right end shows and hides that row. Ctrl and Alt
-/// hold for the next key; Backspace and the arrows repeat while held.
+/// hold for the next key; Backspace and the arrows repeat while held. A
+/// Shift the user turned on goes with those keys too, see [onShiftChanged].
 ///
 /// The letters follow [layout]. With [onNextLayout] a language key beside
 /// the numbers key switches to the next layout, and the space bar names
@@ -179,9 +181,11 @@ class ShellOskPanel extends StatefulWidget {
     this.onLanguageKeyHeld,
     this.onKey,
     this.onSuperChanged,
+    this.onShiftChanged,
     this.onKeyDown,
     this.onSwipeKey,
     this.autocorrect = true,
+    this.autoCapitals = true,
     this.showKeyPopup = true,
     this.split = true,
     this.height = 1.0,
@@ -225,6 +229,13 @@ class ShellOskPanel extends StatefulWidget {
   /// the applications.
   final ValueChanged<bool>? onSuperChanged;
 
+  /// Presses Shift, or lets it go. A Shift the user turned on, never one of
+  /// automatic capitals, is down for the arrows, Tab and the other keys that
+  /// type no text, and for taps and clicks in the app. Text has the capitals
+  /// and symbols it needs without it: typing lets it go, and so does turning
+  /// Shift off.
+  final ValueChanged<bool>? onShiftChanged;
+
   /// A finger landed on a key.
   final VoidCallback? onKeyDown;
 
@@ -233,6 +244,10 @@ class ShellOskPanel extends StatefulWidget {
 
   /// Replaces a mistyped word with its top correction on space or punctuation.
   final bool autocorrect;
+
+  /// Turns Shift on by itself where the editor wants a capital; without it
+  /// only the user does.
+  final bool autoCapitals;
 
   /// Shows a key bubble above the finger while a key is pressed.
   final bool showKeyPopup;
@@ -392,8 +407,16 @@ const _deckTopRow = 0.84;
 const _separators = ' \n.,!?;:';
 const _punctuation = '.,!?;:';
 
+/// What a sentence may end with before its full stop: a letter, a digit, an
+/// emoji, or a mark that closes a word.
+final _sentenceEnd = RegExp(
+  r"""[\p{L}\p{M}\p{N}\p{So}\p{Sk}'"\u2019\u201D\u00BB)\]%]$""",
+  unicode: true,
+);
+
 class _ShellOskPanelState extends State<ShellOskPanel> {
   static const _shiftDoubleTap = Duration(milliseconds: 350);
+  static const _spaceDoubleTap = Duration(milliseconds: 1100);
   static const _longPress = Duration(milliseconds: 450);
   static const _repeatDelay = Duration(milliseconds: 400);
   static const _repeatInterval = Duration(milliseconds: 55);
@@ -420,6 +443,13 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   /// Shift was set by automatic capitals, which may also clear it.
   bool _shiftAutomatic = false;
+
+  /// The user tapped Shift since the editor began: a Shift that is on and
+  /// not automatic is theirs, not one the editor asked for.
+  bool _shiftTapped = false;
+
+  /// What [ShellOskPanel.onShiftChanged] last said.
+  bool _shiftHeld = false;
   bool _ctrlArmed = false;
   bool _altArmed = false;
   bool _superArmed = false;
@@ -467,6 +497,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   _Autocorrection? _undo;
   _SwipedWord? _swiped;
   bool _autoSpace = false;
+
+  /// The spaces a second tap on Space turns into a full stop, until the next
+  /// action: the one just tapped, and the one a suggestion put before it.
+  String? _tappedSpaces;
   final _lastOskEdit = Stopwatch();
   int? _pendingSwipeSerial;
   _Shift _pendingSwipeShift = _Shift.off;
@@ -543,8 +577,20 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _listenCandidates();
     }
     // An automatic Shift must not open the other letters of a script without
-    // capitals.
-    if (oldWidget.layout != widget.layout) _updateAutoShift();
+    // capitals, nor outlast the setting.
+    if (oldWidget.layout != widget.layout ||
+        oldWidget.autoCapitals != widget.autoCapitals) {
+      _updateAutoShift();
+    }
+    // Only a split sheet has a Super key: a board turned whole must not
+    // keep it down with no key to let it go.
+    if (_superArmed &&
+        oldWidget.split &&
+        !widget.split &&
+        widget.presentation == ShellOskPresentation.sheet) {
+      _superArmed = false;
+      widget.onSuperChanged?.call(false);
+    }
   }
 
   void _listenPredictions() {
@@ -579,6 +625,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     unawaited(_candidateSubscription?.cancel());
     _releaseAll();
     if (_superArmed) widget.onSuperChanged?.call(false);
+    _holdShift(false);
     _recognizer.dispose();
     _pressed.dispose();
     _popup.dispose();
@@ -687,9 +734,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     // to another editor, between two Tabs.
     _ctrlArmed = false;
     _altArmed = false;
+    _holdShift(false);
+    _shiftTapped = false;
     _undo = null;
     _swiped = null;
     _autoSpace = false;
+    _tappedSpaces = null;
     _rejectedCorrections.clear();
     _lastOskEdit
       ..stop()
@@ -704,6 +754,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _shiftAutomatic = false;
     _shift =
         active &&
+            widget.autoCapitals &&
             _layout.hasCapitals &&
             input.contentHint & _ContentType.hintUppercase != 0
         ? _Shift.locked
@@ -714,7 +765,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   _AutoCapitals get _autoCapitals {
     final input = _input;
     // An input method composes what the keys spell; a capital changes it.
-    if (input == null ||
+    if (!widget.autoCapitals ||
+        input == null ||
         !input.active ||
         input.inputMethod ||
         !_layout.hasCapitals) {
@@ -772,6 +824,22 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _shift = _Shift.off;
       _shiftAutomatic = false;
     }
+  }
+
+  /// Shift is on because the user turned it on.
+  bool get _shiftPressed =>
+      _shiftTapped && _shift != _Shift.off && !_shiftAutomatic;
+
+  void _holdShift(bool held) {
+    if (held == _shiftHeld) return;
+    _shiftHeld = held;
+    widget.onShiftChanged?.call(held);
+  }
+
+  /// Sends text, or a Space, Enter or Backspace that edits it.
+  void _type(ShellOskKeyIntent intent) {
+    _holdShift(false);
+    widget.onKey?.call(intent);
   }
 
   void _remember(String text) {
@@ -844,13 +912,13 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
             0;
   }
 
-  /// Corrections suit the editor: not names, and not an editor that
-  /// states hints without asking for spellchecking or completion.
-  bool get _autocorrects {
+  bool get _autocorrects => widget.autocorrect && _takesProse;
+
+  /// Corrections and full stops suit the editor: not names, and not an
+  /// editor that states hints without asking for spellchecking or completion.
+  bool get _takesProse {
     final input = _input;
-    if (!widget.autocorrect ||
-        !_predicts ||
-        input!.contentPurpose == _ContentType.purposeName) {
+    if (!_predicts || input!.contentPurpose == _ContentType.purposeName) {
       return false;
     }
     final hint = input.contentHint;
@@ -942,7 +1010,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       final prefix = _needsSwipeSpace ? ' ' : '';
       final beforeShift = _shift;
       _noteOskEdit();
-      widget.onKey?.call(ShellOskKeyIntent.text(prefix + committed));
+      _type(ShellOskKeyIntent.text(prefix + committed));
       _remember(prefix + committed);
       _undo = null;
       _autoSpace = false;
@@ -992,7 +1060,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _rejectedCorrections.contains(word.toLowerCase())) {
       return null;
     }
-    widget.onKey?.call(ShellOskKeyIntent.replace(word, correction + separator));
+    _type(ShellOskKeyIntent.replace(word, correction + separator));
     _replaceTyped(word, correction + separator);
     return _Autocorrection(word, correction, separator);
   }
@@ -1003,7 +1071,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       widget.onKeyDown?.call();
       if (choice != swiped.word) {
         _noteOskEdit();
-        widget.onKey?.call(ShellOskKeyIntent.replace(swiped.word, choice));
+        _type(ShellOskKeyIntent.replace(swiped.word, choice));
         _replaceTyped(swiped.word, choice);
         final reordered = [
           choice,
@@ -1022,9 +1090,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _update(() {
       if (choice == word) {
         _rejectedCorrections.add(word.toLowerCase());
-        widget.onKey?.call(const ShellOskKeyIntent.space());
+        _type(const ShellOskKeyIntent.space());
       } else {
-        widget.onKey?.call(ShellOskKeyIntent.replace(word, '$choice '));
+        _type(ShellOskKeyIntent.replace(word, '$choice '));
       }
       _replaceTyped(word, '$choice ');
       _autoSpace = true;
@@ -1098,8 +1166,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     final control = key.spec.control;
     if (control != null && key.spec.repeats) {
       touch.done = true;
-      // A key with Ctrl, Alt, or Super acts once.
-      final repeat = !_ctrlArmed && !_altArmed && !_superArmed;
+      // A key with Ctrl, Alt, Super or a Shift for one key acts once.
+      final shiftOnce =
+          _shiftPressed &&
+          _shift == _Shift.once &&
+          control != _OskControl.backspace;
+      final repeat = !_ctrlArmed && !_altArmed && !_superArmed && !shiftOnce;
       _handleControl(control, key.spec);
       if (repeat) {
         _repeat?.cancel();
@@ -1221,6 +1293,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _requestedWord = null;
     _prediction = null;
     _swiped = null;
+    _tappedSpaces = null;
     _strip.value = const _StripSuggestions.empty();
     final serial = ++_predictionSerial;
     _pendingSwipeSerial = serial;
@@ -1311,8 +1384,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (identical(_undo, undo)) _undo = null;
     if (identical(_swiped, swiped)) _swiped = null;
     if (_autoSpace && autoSpace) _autoSpace = false;
+    _tappedSpaces = null;
     _pendingSwipeSerial = null;
     _updateAutoShift();
+    if (!_shiftPressed) _holdShift(false);
     _wordChanged();
     if ((_layer, _shift, _ctrlArmed, _altArmed, _superArmed) != before) {
       setState(() {});
@@ -1344,7 +1419,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _autoSpace &&
         _typed.endsWith(' ')) {
       _noteOskEdit();
-      widget.onKey?.call(ShellOskKeyIntent.replace(' ', text));
+      _type(ShellOskKeyIntent.replace(' ', text));
       _update(() {
         _replaceTyped(' ', text);
         _releaseShift(spec);
@@ -1356,7 +1431,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       return;
     }
     _noteOskEdit();
-    widget.onKey?.call(ShellOskKeyIntent.text(text));
+    _type(ShellOskKeyIntent.text(text));
     _update(() {
       if (_isWordCharacter(text)) {
         if (_word.isEmpty) {
@@ -1391,7 +1466,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       if (key != null) _releaseShift(key);
       final correction = _correctWord(text);
       if (correction == null) {
-        widget.onKey?.call(intent);
+        _type(intent);
         _remember(text);
       } else {
         _undo = correction;
@@ -1482,6 +1557,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _shift = _Shift.off;
       _shiftAutomatic = false;
     });
+    _holdShift(false);
   }
 
   void _tapShift(Duration? time) {
@@ -1496,6 +1572,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _Shift.locked => _Shift.off,
       };
     });
+    _shiftTapped = true;
+    _holdShift(_shiftPressed);
   }
 
   static String _dropLastCodePoint(String text) {
@@ -1520,7 +1598,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (swiped != null) {
       final full = swiped.prefix + swiped.word;
       _noteOskEdit();
-      widget.onKey?.call(ShellOskKeyIntent.replace(full, ''));
+      _type(ShellOskKeyIntent.replace(full, ''));
       _update(() {
         _replaceTyped(full, '');
         _strip.value = const _StripSuggestions.empty();
@@ -1533,12 +1611,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       final typed = undo.typed + undo.separator;
       _rejectedCorrections.add(undo.typed.toLowerCase());
       _noteOskEdit();
-      widget.onKey?.call(ShellOskKeyIntent.replace(corrected, typed));
+      _type(ShellOskKeyIntent.replace(corrected, typed));
       _update(() => _replaceTyped(corrected, typed));
       return;
     }
     _noteOskEdit();
-    widget.onKey?.call(const ShellOskKeyIntent.backspace());
+    _type(const ShellOskKeyIntent.backspace());
     _update(() {
       if (_typed.isNotEmpty) {
         _typed = _dropLastCodePoint(_typed);
@@ -1566,6 +1644,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _shift = _Shift.off;
       _shiftAutomatic = false;
     });
+    _holdShift(false);
   }
 
   void _holdLanguageKey(_Touch touch) {
@@ -1603,17 +1682,50 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       );
       return;
     }
+    if (intent.action != ShellOskKeyAction.space) {
+      _sendSeparator(intent, text);
+      return;
+    }
+    if (_endSentence()) return;
     _OskLayer? nextLayer;
-    if (intent.action == ShellOskKeyAction.space &&
-        _layer != _OskLayer.letters) {
+    if (_layer != _OskLayer.letters) {
       nextLayer = _isNumericEditor ? _OskLayer.numbers : _OskLayer.letters;
     }
+    final spaces = _autoSpace ? '  ' : ' ';
     _sendSeparator(intent, text, nextLayer: nextLayer);
+    _tappedSpaces = spaces;
+  }
+
+  /// The second of two quick taps on Space after a word types a full stop
+  /// before the space; the next Backspace takes it back.
+  bool _endSentence() {
+    final spaces = _tappedSpaces;
+    if (spaces == null ||
+        !_takesProse ||
+        _lastOskEdit.elapsed >= _spaceDoubleTap ||
+        !_typed.endsWith(spaces) ||
+        !_sentenceEnd.hasMatch(
+          _typed.substring(0, _typed.length - spaces.length),
+        )) {
+      return false;
+    }
+    // Denial refuses to replace what the editor does not show before its
+    // cursor: type the space instead of losing the tap.
+    final shown = _input?.textBeforeCursor;
+    if (shown != null && !shown.endsWith(spaces)) return false;
+    _noteOskEdit();
+    _type(ShellOskKeyIntent.replace(spaces, '. '));
+    _update(() {
+      _replaceTyped(spaces, '. ');
+      _undo = _Autocorrection(spaces, '.', ' ');
+    });
+    return true;
   }
 
   /// A key after which the panel no longer knows what precedes the cursor.
   void _sendCursorKey(ShellOskKeyIntent intent) {
     _noteOskEdit();
+    _holdShift(_shiftPressed);
     widget.onKey?.call(intent);
     _update(() {
       _ctrlArmed = false;

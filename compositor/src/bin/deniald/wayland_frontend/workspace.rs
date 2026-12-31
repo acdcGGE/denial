@@ -6,6 +6,7 @@
 //! workspace.
 
 use denial_core::topology::OutputId;
+use smithay::desktop::Window;
 
 use super::super::settings::WorkspaceSettings;
 use super::WaylandFrontend;
@@ -79,10 +80,8 @@ impl WaylandFrontend {
     }
 
     pub(super) fn mark_window_minimized(&mut self, window_id: u64, fallback: OutputId) {
-        let id = WindowId::new(window_id);
-        self.workspace_focus_history
-            .retain(|_, focused| *focused != window_id);
-        let record = self.window_registry.ensure(id);
+        let record = self.window_registry.ensure(WindowId::new(window_id));
+        record.last_focus = None;
         let preferred = record
             .workspace
             .take()
@@ -116,18 +115,14 @@ impl WaylandFrontend {
         Some(location)
     }
 
-    pub(super) fn record_workspace_focus(&mut self, window_id: u64) {
-        if let Some(location) = self.workspace_location(window_id) {
-            self.workspace_focus_history
-                .insert((location.output, location.workspace), window_id);
-        }
-    }
-
+    /// The window a workspace gives the keyboard to when it shows again. A
+    /// dialog counts as itself: it comes back with its whole family, and once
+    /// it is closed the window that had the keyboard before it takes over.
     pub(super) fn remembered_workspace_focus(&self, monitor_id: i64, workspace: u8) -> Option<u64> {
         let output = u64::try_from(monitor_id).ok().map(OutputId)?;
-        self.workspace_focus_history
-            .get(&(output, workspace))
-            .copied()
+        self.window_registry
+            .last_focused(WorkspaceLocation { output, workspace })
+            .map(WindowId::get)
     }
 
     pub(super) fn window_is_on_active_workspace(&self, window_id: u64) -> bool {
@@ -137,6 +132,30 @@ impl WaylandFrontend {
         self.window_record(window_id)
             .and_then(|record| record.workspace)
             .is_some_and(|location| location.workspace == self.active_workspace(location.output))
+    }
+
+    pub(super) fn window_workspace_location(&self, window: &Window) -> Option<WorkspaceLocation> {
+        if let Some(space) = self.managed_layout_space(window) {
+            return Some(WorkspaceLocation {
+                output: space.output,
+                workspace: space.workspace,
+            });
+        }
+        let root = self.window_root_surface(window)?;
+        let window_id = self.surface_id(&root)?;
+        self.workspace_location(window_id)
+    }
+
+    /// Whether `window` belongs to a workspace that is not currently active on
+    /// its output. Returns `false` when workspaces are disabled or when the
+    /// window has no workspace assignment (such as a newly mapped or minimized
+    /// window).
+    pub(super) fn window_on_inactive_workspace(&self, window: &Window) -> bool {
+        is_inactive_workspace(
+            self.workspaces_enabled,
+            self.window_workspace_location(window),
+            |output| self.active_workspace(output),
+        )
     }
 
     pub(super) fn switch_workspace(&mut self, monitor_id: i64, workspace: u8) -> bool {
@@ -182,10 +201,9 @@ impl WaylandFrontend {
         {
             return None;
         }
-        let id = WindowId::new(window_id);
-        self.workspace_focus_history
-            .retain(|_, focused| *focused != window_id);
-        let location = self.window_registry.get_mut(id)?.workspace.as_mut()?;
+        let record = self.window_registry.get_mut(WindowId::new(window_id))?;
+        record.last_focus = None;
+        let location = record.workspace.as_mut()?;
         if let Some(output) = output {
             location.output = output;
         }
@@ -249,15 +267,6 @@ impl WaylandFrontend {
 
         self.active_workspaces
             .retain(|output, _| present.contains(output));
-        let migrated_focus = self
-            .workspace_focus_history
-            .iter()
-            .filter_map(|(&(output, workspace), &window_id)| {
-                (!present.contains(&output)).then_some((workspace, window_id))
-            })
-            .collect::<Vec<_>>();
-        self.workspace_focus_history
-            .retain(|(output, _), _| present.contains(output));
         for output in &present {
             self.active_workspaces.entry(*output).or_insert(1);
         }
@@ -266,14 +275,8 @@ impl WaylandFrontend {
                 record.workspace = None;
                 record.minimized_output = None;
             }
-            self.workspace_focus_history.clear();
             return;
         };
-        for (workspace, window_id) in migrated_focus {
-            self.workspace_focus_history
-                .entry((fallback, workspace.min(self.workspace_count).max(1)))
-                .or_insert(window_id);
-        }
         for record in self.window_registry.values_mut() {
             if let Some(location) = record.workspace.as_mut() {
                 if !present.contains(&location.output) {
@@ -287,5 +290,60 @@ impl WaylandFrontend {
                 *output = fallback;
             }
         }
+    }
+}
+
+fn is_inactive_workspace(
+    workspaces_enabled: bool,
+    location: Option<WorkspaceLocation>,
+    active_workspace: impl FnOnce(OutputId) -> u8,
+) -> bool {
+    workspaces_enabled
+        && location.is_some_and(|location| location.workspace != active_workspace(location.output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_workspace_check_respects_enabled_and_assignment() {
+        let out_a = OutputId(1);
+        let out_b = OutputId(2);
+        let active = |output| if output == out_a { 1 } else { 3 };
+
+        assert!(!is_inactive_workspace(
+            false,
+            Some(WorkspaceLocation {
+                output: out_a,
+                workspace: 2,
+            }),
+            active,
+        ));
+        assert!(!is_inactive_workspace(true, None, active));
+        assert!(!is_inactive_workspace(
+            true,
+            Some(WorkspaceLocation {
+                output: out_a,
+                workspace: 1,
+            }),
+            active,
+        ));
+        assert!(is_inactive_workspace(
+            true,
+            Some(WorkspaceLocation {
+                output: out_a,
+                workspace: 2,
+            }),
+            active,
+        ));
+        assert!(is_inactive_workspace(
+            true,
+            Some(WorkspaceLocation {
+                output: out_b,
+                workspace: 1,
+            }),
+            active,
+        ));
     }
 }

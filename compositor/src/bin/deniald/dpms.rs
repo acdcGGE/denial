@@ -1,6 +1,5 @@
 //! Display-power request collection, idle policy, and atomic KMS transitions.
 
-use super::kms_render::output_plane_state;
 use super::*;
 
 pub(super) fn collect_output_power_requests(events: &mut RuntimeState) {
@@ -147,12 +146,7 @@ pub(super) fn synchronize_wake_key(scanouts: &[Scanout], events: &mut RuntimeSta
         .find(|scanout| output_policy::is_internal_panel(&scanout.output.name))
         .filter(|scanout| {
             let output = scanout.output.id;
-            let powered = events
-                .output_power_requests
-                .get(&output)
-                .copied()
-                .unwrap_or(scanout.powered);
-            !powered || events.fingerprint.exclusive_for(output)
+            !events.output_lit(output, scanout.powered) || events.fingerprint.exclusive_for(output)
         });
     events.note_user_activity();
     let Some(panel) = panel else {
@@ -263,11 +257,7 @@ fn power_button_screen_lit(
         .iter()
         .filter(|scanout| phone.is_none_or(|phone| scanout.output.id == phone))
         .any(|scanout| {
-            events
-                .output_power_requests
-                .get(&scanout.output.id)
-                .copied()
-                .unwrap_or(scanout.powered)
+            events.output_lit(scanout.output.id, scanout.powered)
                 && !events.ambient_display.refreshing(scanout.output.id)
                 && !events.fingerprint.exclusive_for(scanout.output.id)
         })
@@ -275,18 +265,13 @@ fn power_button_screen_lit(
 
 /// Turns the screen off or on as the power button does.
 fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
-    // Queued requests are the effective state until the atomic KMS gate runs.
     let outputs = scanouts
         .iter()
         .map(|scanout| {
             let output = scanout.output.id;
             (
                 output,
-                events
-                    .output_power_requests
-                    .get(&output)
-                    .copied()
-                    .unwrap_or(scanout.powered)
+                events.output_lit(output, scanout.powered)
                     && !events.ambient_display.refreshing(output)
                     && !events.fingerprint.exclusive_for(output),
             )
@@ -306,6 +291,15 @@ fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
             warn!("could not lock on power button: authentication is unavailable");
         }
     }
+    // Beside a desk only the phone's panel goes dark, and the desk goes on.
+    if events.idle_policy.phone_output().is_none()
+        && actions
+            .power_requests
+            .iter()
+            .any(|request| !request.powered)
+    {
+        events.end_stay_awake();
+    }
     events.queue_idle_power_requests(actions.power_requests);
 }
 
@@ -315,6 +309,11 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     if events.fingerprint.active() || events.ambient_display.refresh_under_way() {
         return;
     }
+    let handheld = events
+        .wayland
+        .as_ref()
+        .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell);
+    events.idle_policy.set_handheld(handheld);
     synchronize_phone_with_desk(events, now);
     if let Some(phone) = events.idle_policy.phone_output() {
         let inhibited = events.frontend_mut().phone_idle_inhibited();
@@ -330,7 +329,12 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     // A moving full-screen window holds only while it keeps drawing.
     let motion_lapses = events.frontend().shown_motion(now).map(|(_, until)| until);
     events.idle_policy.inhibition_lapses_at(motion_lapses);
+    let sleeps_at = events.idle_policy.quiet_sleep_at();
     events.update_sleep_hold();
+    events.idle_policy.follow_network(now, network_bytes);
+    events
+        .idle_policy
+        .recheck_link(now, super::sleep_transition::wireless_link_up);
     let idle_policy::IdlePolicyActions {
         power_requests,
         lock,
@@ -338,10 +342,24 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     } = events.idle_policy.evaluate(
         now,
         inhibited,
-        scanouts
-            .iter()
-            .map(|scanout| (scanout.output.id, scanout.powered)),
+        scanouts.iter().map(|scanout| {
+            let output = scanout.output.id;
+            let lit = scanout.powered
+                && !events.ambient_display.refreshing(output)
+                && !events.fingerprint.exclusive_for(output);
+            (output, lit)
+        }),
     );
+    events.idle_policy.follow_network(now, network_bytes);
+    if let Some(at) = events.idle_policy.quiet_sleep_at()
+        && Some(at) != sleeps_at
+    {
+        info!(
+            in_ms = at.saturating_duration_since(now).as_millis(),
+            moved = sleeps_at.is_some(),
+            "a dark phone goes to sleep soon"
+        );
+    }
     events.queue_idle_power_requests(power_requests);
     if lock {
         if let Some(authentication) = events.authentication.as_ref() {
@@ -364,6 +382,27 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
             warn!(?sleep, "could not request system sleep after inactivity");
         }
     }
+}
+
+/// How many bytes the network interfaces moved so far, both ways.
+fn network_bytes() -> Option<u64> {
+    Some(moved_bytes(&std::fs::read_to_string("/proc/net/dev").ok()?))
+}
+
+/// The received and sent bytes of every interface in `/proc/net/dev` but the
+/// loopback.
+fn moved_bytes(table: &str) -> u64 {
+    table
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(interface, _)| interface.trim() != "lo")
+        .flat_map(|(_, counters)| {
+            let mut counters = counters.split_ascii_whitespace();
+            [counters.next(), counters.nth(7)]
+        })
+        .flatten()
+        .filter_map(|bytes| bytes.parse::<u64>().ok())
+        .fold(0, u64::wrapping_add)
 }
 
 pub(super) fn synchronize_idle_dpms_configuration(
@@ -429,7 +468,7 @@ pub(super) fn synchronize_requested_display_power(
         Some(idle_policy::DisplayPowerRequest::On) => {
             // The idle timer starts again, so the screen stays on for the
             // usual timeout; clients are not told of user activity.
-            let requests = events.idle_policy.note_activity(Instant::now());
+            let requests = events.idle_policy.light_screens(Instant::now());
             events.queue_idle_power_requests(requests);
             info!("requested compositor-owned display power-on");
             !events.output_power_requests.is_empty()
@@ -484,107 +523,47 @@ pub(super) fn apply_output_power_requests(
     }
 
     // Stop every affected pipeline before disabling any CRTC. This is real
-    // DRM DPMS: `clear()` turns off the connector, CRTC, and planes. Like
-    // Niri, wake does not recommit this parked framebuffer. The output is
-    // re-enabled only after Flutter produces a fresh frame below.
+    // DRM DPMS: KMS turns off the connector, CRTC, and planes. Like Niri,
+    // wake does not recommit the parked framebuffer. The output is re-enabled
+    // only after Flutter produces a fresh frame below.
     let mut waiting_for_power_off = false;
     for &(output, _) in &power_off {
         waiting_for_power_off |= scheduler.begin_power_off(runtime, output, scanouts)?;
     }
     if waiting_for_power_off {
         deferred.extend(power_off.iter().map(|(output, _)| (*output, false)));
-    } else if !power_off.is_empty() {
-        let mut targets = Vec::with_capacity(power_off.len());
+    } else {
         for &(output, scanout_index) in &power_off {
-            let framebuffer_index = scheduler
-                .scanning_framebuffer_index(output, scanouts)
-                .ok_or("DPMS power-off output has no scheduler framebuffer")?;
-            targets.push((output, scanout_index, framebuffer_index));
-        }
-
-        let mut cleared = Vec::with_capacity(targets.len());
-        let mut failure = None;
-        for &(output, scanout_index, framebuffer_index) in &targets {
-            match scanouts[scanout_index].power_off() {
-                Ok(()) => {
-                    // The wake (or a rollback) commits the user's mode.
-                    scanouts[scanout_index].refresh_mode = None;
-                    cleared.push((output, scanout_index, framebuffer_index));
-                }
-                Err(error) => {
-                    failure = Some((scanout_index, error.to_string()));
-                    break;
-                }
-            }
-        }
-
-        if let Some((failed_index, error)) = failure {
-            let mut rollback_failures = Vec::new();
-            for &(output, scanout_index, framebuffer_index) in &cleared {
-                let pool = swapchain
-                    .outputs()
-                    .for_output(output)
-                    .ok_or("DPMS rollback output has no physical buffer pool")?;
-                let framebuffer = pool
-                    .buffers
-                    .get(framebuffer_index)
-                    .ok_or("DPMS rollback framebuffer exceeds its output pool")?
-                    .framebuffer();
-                let state = output_plane_state(&scanouts[scanout_index], framebuffer, pool.size);
-                let restore = scanouts[scanout_index]
-                    .surface
-                    .test_state([state.clone()], true)
-                    .and_then(|()| scanouts[scanout_index].surface.commit([state], false));
-                if let Err(rollback_error) = restore {
-                    rollback_failures.push(format!(
-                        "{}: {rollback_error}",
-                        scanouts[scanout_index].output.name
-                    ));
-                }
-            }
+            let Err(error) = scheduler.submit_power_off(output, scanouts) else {
+                // A monitor may drop its connector before KMS calls it dark.
+                events.dpms_topology.note_powered_off(output);
+                deferred.insert(output, false);
+                continue;
+            };
+            warn!(
+                output = scanouts[scanout_index].output.name,
+                %error,
+                restored_outputs = deferred.len(),
+                requested_outputs = power_off.len(),
+                "aborted compositor-owned display power-off batch"
+            );
+            // The outputs already on their way off wake again once dark.
             for &(output, _) in &power_off {
-                scheduler.cancel_power_off(output, scanouts);
+                if let Some(powered) = deferred.get_mut(&output) {
+                    *powered = true;
+                } else {
+                    scheduler.cancel_power_off(output, scanouts);
+                }
                 events
                     .idle_policy
                     .note_power_failure(output, Instant::now());
                 events.frontend_mut().fail_output_power(output);
             }
-            warn!(
-                output = scanouts[failed_index].output.name,
-                %error,
-                restored_outputs = cleared.len(),
-                requested_outputs = power_off.len(),
-                "aborted compositor-owned display power-off batch"
-            );
-            if !rollback_failures.is_empty() {
-                events.kms_presentation_recovery_requested = true;
-                warn!(
-                    failures = rollback_failures.join("; "),
-                    "DPMS power-off rollback needs in-session KMS recovery"
-                );
-            }
-        } else {
-            for &(output, scanout_index, _) in &targets {
-                scheduler.power_off(runtime, output, scanouts)?;
-                scanouts[scanout_index].powered = false;
-                // Gamma control gives the dark CRTC the identity matrix.
-                events.gamma_reapply_requested = true;
-                events.dpms_topology.note_powered_off(output);
-                power_changed = true;
-                events.output_control_dirty = true;
-                events.pending.remove(&scanouts[scanout_index].output.crtc);
-                info!(
-                    output = scanouts[scanout_index].output.name,
-                    "powered off KMS output through DRM DPMS"
-                );
-                let announce = !events.ambient_display.refreshing(output)
-                    && !events.fingerprint.exclusive_for(output);
-                events
-                    .frontend_mut()
-                    .output_power_applied(output, false, announce);
-            }
+            break;
         }
     }
+    events.output_power_requests = deferred;
+    power_changed |= finish_output_power_off(runtime, scheduler, scanouts, events)?;
 
     if !power_on.is_empty() {
         // Resume Flutter to build the lock UI, but KMS remains off until a
@@ -614,7 +593,51 @@ pub(super) fn apply_output_power_requests(
     }
 
     runtime.set_outputs_visible(scanouts.iter().any(|scanout| scanout.powered))?;
-    events.output_power_requests = deferred;
+    Ok(power_changed)
+}
+
+/// Takes the outputs KMS has turned off since the last call. Until its panel
+/// is dark an output counts as lit, and its request stays queued: input and
+/// the power key read it as the output's state, and sleep waits for it. True
+/// when an output went dark.
+pub(super) fn finish_output_power_off(
+    runtime: &mut flutter_runtime::FlutterRuntime,
+    scheduler: &mut output_scheduler::OutputScheduler,
+    scanouts: &mut [Scanout],
+    events: &mut RuntimeState,
+) -> Result<bool, Box<dyn Error>> {
+    let mut power_changed = false;
+    while let Some(output) = scheduler.powered_off_output(Instant::now()) {
+        scheduler.power_off(runtime, output, scanouts)?;
+        let scanout = scanouts
+            .iter_mut()
+            .find(|scanout| scanout.output.id == output)
+            .ok_or("DPMS power-off references a missing scanout")?;
+        scanout.powered = false;
+        // The wake commits the user's mode.
+        scanout.refresh_mode = None;
+        // A wake asked for meanwhile stays queued.
+        if events.output_power_requests.get(&output) == Some(&false) {
+            events.output_power_requests.remove(&output);
+        }
+        // Gamma control gives the dark CRTC the identity matrix.
+        events.gamma_reapply_requested = true;
+        power_changed = true;
+        events.output_control_dirty = true;
+        events.pending.remove(&scanout.output.crtc);
+        info!(
+            output = scanout.output.name,
+            "powered off KMS output through DRM DPMS"
+        );
+        let announce =
+            !events.ambient_display.refreshing(output) && !events.fingerprint.exclusive_for(output);
+        events
+            .frontend_mut()
+            .output_power_applied(output, false, announce);
+    }
+    if power_changed {
+        runtime.set_outputs_visible(scanouts.iter().any(|scanout| scanout.powered))?;
+    }
     Ok(power_changed)
 }
 

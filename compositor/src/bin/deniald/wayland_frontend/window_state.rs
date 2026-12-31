@@ -515,7 +515,8 @@ impl WaylandFrontend {
             .or_else(|| self.outputs.first())
     }
 
-    pub(super) fn fallback_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+    /// The output under the pointer, or the first that takes windows.
+    pub(super) fn fallback_output(&self) -> Option<&WaylandOutput> {
         let pointer = Point::<i32, Logical>::from((
             self.pointer_location.x.floor() as i32,
             self.pointer_location.y.floor() as i32,
@@ -526,7 +527,10 @@ impl WaylandFrontend {
                 self.window_output_eligible(entry) && entry.logical_geometry.contains(pointer)
             })
             .or_else(|| self.first_window_output())
-            .map(|entry| entry.logical_geometry)
+    }
+
+    pub(super) fn fallback_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.fallback_output().map(|entry| entry.logical_geometry)
     }
 
     /// Remembers where an XDG toplevel was created until its role metadata and
@@ -1721,8 +1725,6 @@ impl WaylandFrontend {
 
     pub(super) fn remove_local_flutter_window(&mut self, window_id: u64) -> bool {
         self.window_registry.remove(WindowId::new(window_id));
-        self.workspace_focus_history
-            .retain(|_, focused| *focused != window_id);
         self.local_windows.remove(window_id)
     }
 
@@ -1805,6 +1807,7 @@ impl WaylandFrontend {
         let removes_toplevel = self.window_for_root_surface(surface).is_some();
         self.remove_window_output_membership(surface);
         self.idle_inhibitors.remove_surface(surface);
+        self.orientation_locks.remove_surface(surface);
         self.invalidate_idle_inhibition();
         let stable_id = self.surfaces.stable_id(&object_id);
         let parent_surface = get_parent(surface);
@@ -1815,12 +1818,7 @@ impl WaylandFrontend {
                 record.placed_transient_parent_geometry = None;
             }
         }
-        if matches!(
-            &self.cursor_status,
-            CursorImageStatus::Surface(cursor_surface) if cursor_surface == surface
-        ) {
-            self.update_cursor_image(CursorImageStatus::default_named());
-        }
+        self.forget_cursor_surface(surface);
 
         {
             let cached_route_is_stale =
@@ -1885,8 +1883,6 @@ impl WaylandFrontend {
 
         if let Some(stable_id) = stable_id {
             self.window_registry.remove(WindowId::new(stable_id));
-            self.workspace_focus_history
-                .retain(|_, focused| *focused != stable_id);
         }
 
         let detached_shm = if remove_identity {

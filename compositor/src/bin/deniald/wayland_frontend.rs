@@ -111,12 +111,13 @@ use tracing::{error, info, warn};
 use super::PendingWindowEvent;
 use super::RuntimeState;
 use super::flutter_runtime::{
-    BufferDamage, ExternalTextureFrame, ShmSnapshotPool,
+    BufferDamage, ExternalTextureFrame, FrameVisibility, ShmSnapshotPool,
 };
 use super::frame_scheduler::FrameTick;
 use super::local_windows::{LocalFlutterWindows, LocalWindowError};
 use super::native_shortcut::ShortcutManager;
 use super::settings::SettingsManager;
+use super::status_bar;
 #[cfg(feature = "xwayland")]
 use super::window_grab::pointer_grab_drives_window;
 use super::window_grab::{
@@ -139,6 +140,8 @@ mod app_scale;
 mod app_specific;
 #[path = "wayland_frontend/attention.rs"]
 mod attention;
+#[path = "wayland_frontend/client_input.rs"]
+mod client_input;
 #[path = "wayland_frontend/own_dialogs.rs"]
 mod own_dialogs;
 #[path = "wayland_frontend/clipboard.rs"]
@@ -180,6 +183,8 @@ pub(super) mod input_method;
 mod exact_placement;
 #[path = "wayland_frontend/insets.rs"]
 mod insets;
+#[path = "wayland_frontend/orientation_lock.rs"]
+mod orientation_lock;
 #[path = "wayland_frontend/managed_window.rs"]
 mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
@@ -283,7 +288,7 @@ use focus::{ClientSurface, KeyboardFocusTarget};
 use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
 use idle_inhibit::IdleInhibitors;
 use input::{ClientInputRoute, RoutedPointerTarget};
-pub(super) use input::{init_libinput, reset_all_input_devices};
+pub(super) use input::{cancel_darkened_touches, init_libinput, reset_all_input_devices};
 pub(super) use input::{
     install_keyboard_settings, install_mouse_settings, install_touchpad_settings,
 };
@@ -631,9 +636,9 @@ pub(super) struct WaylandFrontend {
     /// The latest contact the shell holds: what a move or resize started from
     /// the shell's chrome by touch takes over.
     flutter_touch_press: Option<FlutterTouchPress>,
-    /// The contact that drives a shell-started move or resize. Its motion
-    /// moves the pointer grab and its lift releases it; the shell's own view
-    /// of the contact was cancelled when the grab began.
+    /// The contact that drives a move or resize the shell or a client started.
+    /// Its motion moves the pointer grab and its lift releases it; whoever
+    /// held the contact saw it cancelled when the grab began.
     shell_touch_grab_slot: Option<i32>,
     /// The frames the shell draws around decorated windows.
     shell_frames: ShellFrames,
@@ -684,6 +689,9 @@ pub(super) struct WaylandFrontend {
     /// observed by Flutter's gesture arena (`slot -> widget_id`).
     flutter_observed_touch_slots: HashMap<i32, u64>,
     client_touch_routes: HashMap<i32, ClientInputRoute>,
+    /// Where each finger on a client went down. An entry counts only while its
+    /// slot has a route in `client_touch_routes`.
+    client_touch_presses: HashMap<i32, ClientTouchPress>,
     /// Client contacts that started in a shell edge-swipe region and may
     /// still be claimed by Flutter.
     edge_swipe_candidates: HashMap<i32, input::edge_swipe::EdgeSwipeCandidate>,
@@ -705,7 +713,6 @@ pub(super) struct WaylandFrontend {
     workspaces_enabled: bool,
     workspace_count: u8,
     active_workspaces: HashMap<OutputId, u8>,
-    workspace_focus_history: HashMap<(OutputId, u8), u64>,
     window_placements: WindowPlacementStore,
     window_rules: Vec<window_rules::WindowRule>,
     pub _output_manager_state: OutputManagerState,
@@ -741,6 +748,7 @@ pub(super) struct WaylandFrontend {
     /// When the user last pressed on the phone's screen (or a key while the
     /// phone had focus), for mobile activation grace.
     last_phone_press_at: Option<std::time::Instant>,
+    recent_presses: client_input::RecentPresses,
     idle_inhibitors: IdleInhibitors,
     idle_inhibition_dirty: bool,
     /// Windows were shown, hidden, opened or closed since bypass charging
@@ -752,6 +760,8 @@ pub(super) struct WaylandFrontend {
     /// An app holds idling off through the ScreenSaver or Inhibit portal
     /// interfaces, which name no window.
     portal_idle_inhibit: bool,
+    /// The user holds idling off with the "stay awake" quick tile.
+    stay_awake: bool,
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,
@@ -765,6 +775,7 @@ pub(super) struct WaylandFrontend {
     text_input: TextInputManager,
     keyboard_insets: insets::KeyboardInsets,
     system_insets: insets::SystemInsets,
+    orientation_locks: orientation_lock::OrientationLocks,
     input_method: InputMethodManager,
     outputs: Vec<WaylandOutput>,
     scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,
@@ -780,6 +791,8 @@ pub(super) struct WaylandFrontend {
     /// The pointer's focus got relative motion in the frame being sent.
     pointer_frame_has_relative: bool,
     cursor_status: CursorImageStatus,
+    /// The pen's cursor, while the pen has the cursor.
+    pen_cursor: Option<cursor_state::PenCursor>,
     atlas_origin: Point<f64, Logical>,
     atlas_scale: f64,
 }
@@ -800,6 +813,15 @@ struct FlutterTouchPress {
     location: Point<f64, Logical>,
 }
 
+/// A finger a client was given, where it went down.
+#[derive(Clone, Copy, Debug)]
+struct ClientTouchPress {
+    slot: i32,
+    serial: Serial,
+    time: InputTime,
+    location: Point<f64, Logical>,
+}
+
 struct WaylandOutput {
     id: OutputId,
     connector: String,
@@ -807,6 +829,8 @@ struct WaylandOutput {
     output: Output,
     global: GlobalId,
     logical_geometry: Rectangle<i32, Logical>,
+    /// The mobile status bar's height here, in the output's logical pixels.
+    status_inset: i32,
     capture_source: Rectangle<i32, Physical>,
     capture_size: Size<i32, Physical>,
     powered: bool,

@@ -1,5 +1,5 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 
 import 'dart:async';
 
@@ -35,6 +35,7 @@ import 'burn_in_shift.dart';
 import 'mobile_ui_metrics.dart';
 import 'notification_media.dart';
 import 'notification_open.dart';
+import 'notification_opening.dart';
 
 export 'notification_open.dart'
     show openLockNotification, openMediaPlayer, openNotification;
@@ -45,7 +46,13 @@ import 'package:denial_flutter_sdk/rendering.dart'
 
 import 'shade/shade_backdrop_scene.dart';
 import 'shade/status_bar.dart'
-    show StatusBarReach, statusBarLine, statusBarReachProvider, statusBarRoom;
+    show
+        StatusBarReach,
+        statusBarLine,
+        statusBarReachProvider,
+        statusBarRoom,
+        statusBarRow,
+        statusBarTakenProvider;
 import '../state/phone_desk.dart';
 
 part 'notification_card.dart';

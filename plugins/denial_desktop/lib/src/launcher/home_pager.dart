@@ -9,6 +9,7 @@ import 'home_grid_geometry.dart';
 import 'home_interactions.dart';
 import 'widgets/home_empty_state.dart';
 import 'widgets/home_grid_page.dart';
+import 'widgets/home_undo_pill.dart';
 import 'widgets/page_dots.dart';
 
 /// The paged home grid and its page dots.
@@ -19,6 +20,7 @@ class HomePager extends StatefulWidget {
     required this.hasError,
     required this.pages,
     required this.sharedBottomRow,
+    required this.iconsPerRow,
     required this.controller,
     required this.viewportKey,
     required this.onLayout,
@@ -35,6 +37,7 @@ class HomePager extends StatefulWidget {
 
   /// The first page's bottom row stays put while the pages move.
   final bool sharedBottomRow;
+  final HomeIconsPerRow iconsPerRow;
   final PageController controller;
 
   /// Marks the grid viewport, whose coordinates [HomeGridGeometry] uses.
@@ -50,6 +53,9 @@ class HomePager extends StatefulWidget {
 
   /// Icon and label of a phone tile; rows below a taller cell show no more.
   static const double _rowVisualHeight = 126;
+
+  /// Between the Undo pill and the page dots below it.
+  static const double _undoGap = 8;
 
   @override
   State<HomePager> createState() => _HomePagerState();
@@ -113,6 +119,7 @@ class _HomePagerState extends State<HomePager> {
           inset: HomePager.inset,
           rowGap: HomePager.dotsReservedHeight,
           sharedBottomRow: widget.sharedBottomRow,
+          iconsPerRow: widget.iconsPerRow,
         );
         HomeGridLayout.columns = geometry.columns;
         HomeGridLayout.rows = geometry.rows;
@@ -213,6 +220,13 @@ class _HomePagerState extends State<HomePager> {
                 left: 0,
                 right: 0,
                 child: _HomePageDots(count: pageCount),
+              ),
+            if (slots != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: constraints.maxHeight - dotsTop + HomePager._undoGap,
+                child: const HomeUndoPill(),
               ),
           ],
         );

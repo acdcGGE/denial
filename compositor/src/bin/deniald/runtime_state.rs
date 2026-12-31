@@ -348,7 +348,8 @@ impl RuntimeState {
     }
 
     /// Plays what the notifications in `events` sound like, once
-    /// [`Self::note_call_notifications`] followed them.
+    /// [`Self::note_call_notifications`] followed them. In silent mode each
+    /// that would sound vibrates instead, whatever the volume.
     pub(super) fn play_notification_sounds<'a>(
         &self,
         events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
@@ -365,8 +366,14 @@ impl RuntimeState {
         };
         for event in events {
             let sounds = notification_sound::sounds_for(event, policy);
-            self.notification_sounds
-                .play(sounds, settings.notification_volume());
+            if !settings.silent() {
+                self.notification_sounds
+                    .play(sounds, settings.notification_volume());
+            } else if let Some(authentication) = &self.authentication
+                && !sounds.is_empty()
+            {
+                authentication.vibrate_for_notification(settings.notification_vibration());
+            }
         }
     }
 
@@ -623,6 +630,20 @@ impl RuntimeState {
 
     const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
 
+    /// Whether an output that KMS has at `powered` is lit for its user. What
+    /// was last asked for counts before KMS has it. The always-on display
+    /// takes a power-off out of the queue while its picture fades in: one the
+    /// user asked for counts all the same, while the idle timeout's can still
+    /// be called off by a touch.
+    pub(super) fn output_lit(&self, output: OutputId, powered: bool) -> bool {
+        self.output_power_requests
+            .get(&output)
+            .copied()
+            .unwrap_or(powered)
+            && !(self.ambient_display.turning_off(output)
+                && self.idle_policy.blanked_by_user(output))
+    }
+
     pub(super) fn output_wake_needed(&self) -> bool {
         let phone = self.idle_policy.phone_output();
         if self
@@ -679,14 +700,35 @@ impl RuntimeState {
     }
 
     /// Sleep waits while an app asked for it, while a logind sleep block
-    /// inhibitor is active, or while sound plays or records: it would stop
-    /// what the user hears or interrupt an inhibited task.
+    /// inhibitor is active, while sound plays or records, or during a phone
+    /// call, whose voice may not pass the audio service: it would stop what
+    /// the user hears or interrupt an inhibited task. A phone or tablet also
+    /// stays up while a charger is connected. Its drivers may run the
+    /// charging: a sleep would end the fast charging of some, and the checks
+    /// of temperature and current of others.
     pub(super) fn update_sleep_hold(&mut self) {
-        self.idle_policy.set_suspend_inhibited(
-            self.portal_suspend_hold
-                || self.audio_activity.holds_sleep()
-                || self.logind_sleep_block_inhibited(),
-        );
+        let app = self.portal_suspend_hold;
+        let sound = self.audio_activity.holds_sleep();
+        let logind = self.logind_sleep_block_inhibited();
+        let call = self.phone_call_ringing() || self.phone_call_under_way();
+        let charger = self.charger_holds_sleep();
+        if self
+            .idle_policy
+            .set_suspend_inhibited(app || sound || logind || call || charger, Instant::now())
+        {
+            info!(
+                app,
+                sound, logind, call, charger, "what holds sleep off changed"
+            );
+        }
+    }
+
+    fn charger_holds_sleep(&self) -> bool {
+        self.charge_hold.charger_connected()
+            && self
+                .wayland
+                .as_ref()
+                .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell)
     }
 
     /// What keeps the system awake without keeping the screen on.
@@ -724,6 +766,20 @@ impl RuntimeState {
                 pid: None,
             });
         }
+        if self.phone_call_ringing() || self.phone_call_under_way() {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "call",
+                app: None,
+                pid: None,
+            });
+        }
+        if self.charger_holds_sleep() {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "charger",
+                app: None,
+                pid: None,
+            });
+        }
         report
     }
 
@@ -740,6 +796,30 @@ impl RuntimeState {
             frontend.set_portal_idle_inhibit(idle);
         }
         info!(idle, suspend, "apps changed what they hold off");
+    }
+
+    /// The "stay awake" tile keeps the screen on, unlocked and the system
+    /// awake, or stops. Never saved: a locked session takes no hold.
+    pub(super) fn request_stay_awake(&mut self, hold: bool) {
+        self.set_stay_awake(hold && !self.secure_session_locked());
+    }
+
+    /// The session locked, or the user turned the screen off: what the user
+    /// kept the screen on for is over. Without this a dark screen that does
+    /// not lock would hold off sleep until the battery is empty.
+    pub(super) fn end_stay_awake(&mut self) {
+        self.set_stay_awake(false);
+    }
+
+    fn set_stay_awake(&mut self, hold: bool) {
+        if let Some(frontend) = self.wayland.as_mut()
+            && frontend.set_stay_awake(hold)
+        {
+            if !hold {
+                self.idle_policy.note_inhibition_ended(Instant::now());
+            }
+            info!(hold, "the user's stay awake changed");
+        }
     }
 
     /// An app said the user is active (`SimulateUserActivity`): the idle

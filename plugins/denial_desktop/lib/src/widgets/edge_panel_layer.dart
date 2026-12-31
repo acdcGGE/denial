@@ -2,6 +2,7 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -11,6 +12,7 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
+import '../desktop/desk_keyboard_swipe.dart';
 import 'gesture_pill_tuck.dart';
 import 'liquid_pill.dart';
 import 'sampled_ink.dart';
@@ -27,7 +29,9 @@ class SystemKeyboardLayer extends ConsumerWidget {
   const SystemKeyboardLayer({this.hints = false, super.key});
 
   /// Shows where the opening swipe starts, and the scroll strip's thumb
-  /// while the keyboard is open: the phone's, beside its home pill.
+  /// while the keyboard is open: the phone's, beside its home pill. The
+  /// desktop's shows only the pill, on a touch screen
+  /// ([deskKeyboardSwipeProvider]).
   final bool hints;
 
   @override
@@ -215,6 +219,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   late final ValueListenable<double> _drag;
   late final ValueListenable<double> _sink;
   final _translation = ValueNotifier(Offset.zero);
+  late final AppLifecycleListener _lifecycle;
   double _panelHeight = 0;
   bool _shown = false;
   bool _scrollReady = false;
@@ -235,6 +240,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
     )..addListener(_updatePresentation);
     _shown = unit(_controller.value) > 0.001;
     _scrollReady = unit(_controller.value) >= 0.98;
+    _lifecycle = AppLifecycleListener(onHide: _settleUnseen);
     ref.read(hapticsServiceProvider).prewarm();
   }
 
@@ -249,6 +255,15 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _measure();
+  }
+
+  /// Nothing moves while every screen is dark: the keyboard is where it
+  /// belongs at once, not still on its way there in the first frame after.
+  void _settleUnseen() {
+    _controller.stop();
+    _controller.value = ref.read(referenceShellProvider).edgePanelVisible
+        ? 1.0
+        : 0.0;
   }
 
   /// The view, the shortcut row or the user's shape changed the keyboard's
@@ -268,6 +283,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   void dispose() {
     _drag.removeListener(_followDrag);
     _sink.removeListener(_updateTranslation);
+    _lifecycle.dispose();
     _controller.dispose();
     _translation.dispose();
     super.dispose();
@@ -324,6 +340,10 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
         _controller.value = 0;
         return;
       }
+      if (!SchedulerBinding.instance.framesEnabled) {
+        _settleUnseen();
+        return;
+      }
       springTo(
         _controller,
         visible ? 1.0 : 0.0,
@@ -370,7 +390,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
               ),
             ),
           ),
-          _EdgePanelGestureTarget(pill: widget.hints),
+          _EdgePanelGestureTarget(phone: widget.hints),
         ],
       ),
     );
@@ -378,12 +398,13 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
 }
 
 class _EdgePanelGestureTarget extends ConsumerStatefulWidget {
-  const _EdgePanelGestureTarget({required this.pill});
+  const _EdgePanelGestureTarget({required this.phone});
 
-  /// A pill like the home pill, on the same line, marks where the swipe
-  /// starts: only on the pill, between the home pill's area and the right
-  /// edge.
-  final bool pill;
+  /// On the phone a pill like the home pill, on the same line, marks where
+  /// the swipe starts: only on the pill, between the home pill's area and
+  /// the right edge. On the desktop [deskKeyboardSwipeProvider] says whether
+  /// and where a pill marks it.
+  final bool phone;
 
   @override
   ConsumerState<_EdgePanelGestureTarget> createState() =>
@@ -401,16 +422,35 @@ class _EdgePanelGestureTargetState
 
   @override
   Widget build(BuildContext context) {
-    final pill = widget.pill;
+    final desk = widget.phone ? null : ref.watch(deskKeyboardSwipeProvider);
+    final pill = desk?.pill ?? true;
+    final bar = desk?.bar ?? 0;
     final (edgePanelVisible, locked, tucked) = ref.watch(
       referenceShellProvider.select(
         (state) => (
           state.edgePanelVisible,
           state.lockLayerVisible,
-          state.gesturePillsTucked,
+          desk == null
+              ? state.gesturePillsTucked
+              : desk.tucks &&
+                    !state.gesturePillsRevealed &&
+                    !state.edgePanelEngaged,
         ),
       ),
     );
+    // On the lock screen only a typed password has the keyboard: without its
+    // field a swipe here is the lock screen's. The phone's PIN has a pad.
+    final offered =
+        !ref.watch(referenceShellProvider.select((state) => state.locked)) ||
+        ref.watch(
+          authenticationProvider.select(
+            (state) => switch (state.prompt) {
+              final prompt? =>
+                prompt.requiresResponse && !(widget.phone && prompt.isPin),
+              null => false,
+            },
+          ),
+        );
     final pillHidden = ref.watch(
       shellSettingsProvider.select(
         (settings) => settings.appearance.hideGesturePills,
@@ -418,25 +458,28 @@ class _EdgePanelGestureTargetState
     );
     final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
-    final target = ReferenceShellMetrics.edgePanelGestureRect(size);
+    final target = ReferenceShellMetrics.edgePanelGestureRect(size, bar: bar);
     return Positioned(
       left: target.left,
       bottom: ReferenceShellMetrics.gestureBottomInset,
       width: target.width,
-      height: ReferenceShellMetrics.edgePanelGestureHeight,
-      child: TextFieldTapRegion(
+      height: target.height,
+      child: TapRegion(
+        groupId: EditableText,
+        behavior: HitTestBehavior.translucent,
         child: IgnorePointer(
-          ignoring: edgePanelVisible,
+          ignoring: edgePanelVisible || !offered,
           child: Listener(
             onPointerDown: (_) => controller.holdGesturePills(true),
             onPointerUp: (_) => controller.holdGesturePills(false),
             onPointerCancel: (_) => controller.holdGesturePills(false),
             child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
+              behavior: HitTestBehavior.translucent,
               onVerticalDragStart: (_) {
-                _revealing = ref
-                    .read(referenceShellProvider)
-                    .gesturePillsTucked;
+                // On the desktop the app in front may be on another output.
+                _revealing =
+                    (desk?.tucks ?? true) &&
+                    ref.read(referenceShellProvider).gesturePillsTucked;
                 if (_revealing) {
                   controller.revealGesturePills();
                   return;
@@ -461,42 +504,52 @@ class _EdgePanelGestureTargetState
                 }
                 controller.endEdgePanelDrag(0.0);
               },
-              child: !pill || pillHidden
-                  ? const SizedBox.expand()
-                  : Stack(
-                      children: [
-                        // The pill in the ink of what lies behind it, sampled
-                        // as the home pill's in a band a little taller than
-                        // the pill. Under the keyboard or the lock screen it
-                        // keeps sampling, so it shows again in that ink.
-                        Positioned(
-                          left: 0,
-                          bottom:
-                              ReferenceShellMetrics.gesturePillCentre -
-                              ReferenceShellMetrics.gestureBottomInset -
-                              _sampleHeight / 2,
-                          width: target.width,
-                          height: _sampleHeight,
-                          child: Visibility(
-                            visible: !edgePanelVisible && !locked,
-                            maintainState: true,
-                            maintainAnimation: true,
-                            child: SampledInk(
-                              columns: 3,
-                              fallback: context.shellColors.gesturePill,
-                              builder: (context, ink, _) => Center(
-                                child: SizedBox(
-                                  width: target.width,
-                                  height: PillLiquid.restThickness,
-                                  child: GesturePillTuck(
-                                    tucked: tucked,
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        color: ink,
-                                        borderRadius: BorderRadius.circular(
-                                          PillLiquid.restThickness / 2,
-                                        ),
-                                      ),
+              child: Stack(
+                children: [
+                  // The pill's own strip is the swipe's alone. The bar under
+                  // it keeps its taps.
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    bottom: bar - ReferenceShellMetrics.gestureBottomInset,
+                    child: const AbsorbPointer(),
+                  ),
+                  if (pill && !pillHidden)
+                    // The pill in the ink of what lies behind it, sampled as
+                    // the home pill's in a band a little taller than the pill.
+                    // Under the keyboard or the lock screen it keeps sampling,
+                    // so it shows again in that ink.
+                    Positioned(
+                      left: 0,
+                      bottom:
+                          bar +
+                          ReferenceShellMetrics.gesturePillCentre -
+                          ReferenceShellMetrics.gestureBottomInset -
+                          _sampleHeight / 2,
+                      width: target.width,
+                      height: _sampleHeight,
+                      child: Visibility(
+                        visible: !edgePanelVisible && !locked,
+                        maintainState: true,
+                        maintainAnimation: true,
+                        child: SampledInk(
+                          columns: 3,
+                          fallback: context.shellColors.gesturePill,
+                          builder: (context, ink, _) => Center(
+                            child: SizedBox(
+                              width: target.width,
+                              height: PillLiquid.restThickness,
+                              child: GesturePillTuck(
+                                // With the bar under it gone or back, the
+                                // pill is in its new place at once.
+                                key: ValueKey(bar),
+                                tucked: tucked,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: ink,
+                                    borderRadius: BorderRadius.circular(
+                                      PillLiquid.restThickness / 2,
                                     ),
                                   ),
                                 ),
@@ -504,8 +557,10 @@ class _EdgePanelGestureTargetState
                             ),
                           ),
                         ),
-                      ],
+                      ),
                     ),
+                ],
+              ),
             ),
           ),
         ),

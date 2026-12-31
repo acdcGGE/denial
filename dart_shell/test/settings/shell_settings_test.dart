@@ -15,6 +15,7 @@ void main() {
         colorSchemePreference: DesktopColorSchemePreference.preferLight,
         accentSource: ShellAccentSource.custom,
         customAccentColor: Color(0xffc062ff),
+        wallpaperAccentColor: Color(0xffa63e37),
         fontFamily: 'Noto Sans',
         windowCornerRadiusScale: 1.35,
         interfaceCornerRadiusScale: 0.7,
@@ -52,6 +53,8 @@ void main() {
         cursorSize: 44,
         homeLabelSize: 16,
         homeIconScale: 0.8,
+        homeColumns: 5,
+        homeColumnsLandscape: 8,
         cursorThemeId: 'imported-theme-sha256',
         allowClientCursorSurfaces: false,
       ),
@@ -172,6 +175,7 @@ void main() {
       'localization': <String, dynamic>{'locale': 'future-locale'},
       'appearance': <String, dynamic>{
         'accentSource': 'future-source',
+        'wallpaperAccentColor': 'red',
         'fontFamily': 'invalid\u0000family',
         'windowCornerRadiusScale': 400,
         'interfaceCornerRadiusScale': -3,
@@ -179,6 +183,8 @@ void main() {
         'cursorSize': 400,
         'homeLabelSize': 400,
         'homeIconScale': 0.1,
+        'homeColumns': 1,
+        'homeColumnsLandscape': 'many',
         'cursorThemeId': '\u0000invalid',
         'allowClientCursorSurfaces': 'sometimes',
       },
@@ -203,6 +209,7 @@ void main() {
 
     expect(settings.localization.locale, ShellLocalePreference.system);
     expect(settings.appearance.accentSource, ShellAccentSource.custom);
+    expect(settings.appearance.wallpaperAccentColor, isNull);
     expect(settings.appearance.fontFamily, isEmpty);
     expect(settings.appearance.windowCornerRadiusScale, ShellRoundness.maximum);
     expect(
@@ -213,6 +220,8 @@ void main() {
     expect(settings.appearance.cursorSize, shellCursorMaximumSize);
     expect(settings.appearance.homeLabelSize, 18);
     expect(settings.appearance.homeIconScale, 0.7);
+    expect(settings.appearance.homeColumns, 3);
+    expect(settings.appearance.homeColumnsLandscape, 0);
     expect(settings.appearance.cursorThemeId, 'bibata_modern_ice');
     expect(settings.appearance.allowClientCursorSurfaces, isTrue);
     expect(settings.layout.windowLayout, DesktopWindowLayout.stacking);
@@ -273,6 +282,7 @@ void main() {
         'swipeVibration': true,
         'vibration': false,
         'vibrationStrength': 9,
+        'silent': true,
         'ringVolume': 0.65,
         'notificationVolume': 0.25,
         'alarmVolume': 0,
@@ -291,6 +301,7 @@ void main() {
     expect(settings.sound.swipeVibration, isTrue);
     expect(settings.sound.vibration, isFalse);
     expect(settings.sound.vibrationStrength, vibrationStrengthMaximum);
+    expect(settings.sound.silent, isTrue);
     expect(settings.sound.ringVolume, 0.65);
     expect(settings.sound.notificationVolume, 0.25);
     expect(settings.sound.alarmVolume, alarmVolumeMinimum);
@@ -332,7 +343,7 @@ void main() {
 
     expect(settings.appearance.windowCornerRadiusScale, 0.5);
     expect(settings.appearance.interfaceCornerRadiusScale, 1.2);
-    final appearance = settings.toJson()['appearance']! as Map<String, Object>;
+    final appearance = settings.toJson()['appearance']! as Map<String, Object?>;
     for (final old in <String>[
       'cornerRadiusScale',
       'monitorCornerRadiusScale',

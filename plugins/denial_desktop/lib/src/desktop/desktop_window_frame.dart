@@ -47,9 +47,13 @@ import '../state/phone_desk.dart';
 double desktopWindowPresentationOpacity({
   required ShellTransparencyMode transparencyMode,
   required bool minimized,
+  required bool absorbed,
   required bool desktopWidget,
   required double windowOpacity,
 }) {
+  if (absorbed) {
+    return 0.0;
+  }
   if (transparencyMode == ShellTransparencyMode.glass) {
     return windowOpacity;
   }
@@ -234,6 +238,27 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
       borderWidth: border.plane ? border.width : 0,
       borderColor: border.color,
     );
+    final shadowAfterContent =
+        pluginFrame == null && closing.frameMargins == EdgeInsets.zero;
+    final Widget? closingShadow = drawsServerFrame
+        ? Builder(
+            builder: (context) => IgnorePointer(
+              child: CustomPaint(
+                painter: DesktopWindowShadowPainter(
+                  windowId: closing.window.objectId,
+                  radius: radius,
+                  shadowColor: context.shellColors.shadow,
+                  opacity: DesktopPresentationOpacity.of(context),
+                  frameMargins: closing.frameMargins,
+                  devicePixelRatio: devicePixelRatio,
+                  holeOutset: shadowAfterContent && border.plane
+                      ? border.width
+                      : 0.0,
+                ),
+              ),
+            ),
+          )
+        : null;
     Widget result = DesktopWindowCloseAnimation(
       effect: closing.effect,
       seed: Object.hash(closing.window.objectId, closing.id),
@@ -242,19 +267,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
         fit: StackFit.expand,
         clipBehavior: Clip.none,
         children: [
-          if (drawsServerFrame)
-            Builder(
-              builder: (context) => IgnorePointer(
-                child: CustomPaint(
-                  painter: DesktopWindowShadowPainter(
-                    windowId: closing.window.objectId,
-                    radius: radius,
-                    shadowColor: context.shellColors.shadow,
-                    opacity: DesktopPresentationOpacity.of(context),
-                  ),
-                ),
-              ),
-            ),
+          if (closingShadow != null && !shadowAfterContent) closingShadow,
           if (pluginFrame == null)
             content
           else
@@ -269,6 +282,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               scale: DesktopMetrics.shellScaleOf(closing.window.monitorId),
               child: content,
             ),
+          if (closingShadow != null && shadowAfterContent) closingShadow,
           if (!border.plane && border.width > 0.0)
             Builder(
               builder: (context) => IgnorePointer(
@@ -311,6 +325,8 @@ class DesktopWindowFrame extends ConsumerWidget {
     required this.minimized,
     required this.desktopWidget,
     required this.offscreenMinimized,
+    this.absorbed = false,
+    this.origin,
     required this.desktopWidgetEntering,
     required this.desktopWidgetExiting,
     required this.desktopWidgetTransitionDuration,
@@ -342,6 +358,12 @@ class DesktopWindowFrame extends ConsumerWidget {
   final bool minimized;
   final bool desktopWidget;
   final bool offscreenMinimized;
+
+  /// Minimized into its target, or on its way: it fades out there.
+  final bool absorbed;
+
+  /// Where a restored window grows from, instead of where it rested.
+  final Rect? origin;
   final bool desktopWidgetEntering;
   final bool desktopWidgetExiting;
   final Duration desktopWidgetTransitionDuration;
@@ -505,12 +527,14 @@ class DesktopWindowFrame extends ConsumerWidget {
       sourceSize: window.contentCoordinateRect.size,
     );
     final minimizeDelta = frame.center - placement.frame.center;
-    final minimizedOffset = offscreenMinimized
+    final minimizedOffset = absorbed
+        ? Offset.zero
+        : offscreenMinimized
         ? minimizeDelta.dx.abs() > minimizeDelta.dy.abs()
               ? Offset(0.12 * minimizeDelta.dx.sign, 0)
               : Offset(0, 0.12 * minimizeDelta.dy.sign)
         : const Offset(0, 0.16);
-    final minimizeCurve = minimized
+    final minimizeCurve = minimized || absorbed
         ? Motion.md3EmphasizedAccelerate
         : Motion.md3EmphasizedDecelerate;
     return DesktopAnimatedWindowPosition(
@@ -527,6 +551,7 @@ class DesktopWindowFrame extends ConsumerWidget {
       switching: switching,
       desktopWidget: desktopWidget,
       offscreenMinimized: offscreenMinimized,
+      origin: origin,
       dragging: placement.dragging,
       resizing: placement.resizing,
       layoutPreviewing: placement.layoutPreviewing,
@@ -569,6 +594,7 @@ class DesktopWindowFrame extends ConsumerWidget {
             child: IgnorePointer(
               ignoring:
                   minimized ||
+                  absorbed ||
                   overviewDeparting ||
                   desktopWidgetEntering ||
                   desktopWidgetExiting ||
@@ -580,7 +606,7 @@ class DesktopWindowFrame extends ConsumerWidget {
                 child: AnimatedScale(
                   duration: minimizeEffectDuration,
                   curve: minimizeCurve,
-                  scale: minimized ? 0.84 : 1.0,
+                  scale: minimized && !absorbed ? 0.84 : 1.0,
                   child: DesktopHeldPets(
                     window: window,
                     pets: heldPets,
@@ -590,6 +616,7 @@ class DesktopWindowFrame extends ConsumerWidget {
                     opacity: desktopWindowPresentationOpacity(
                       transparencyMode: theme.transparencyMode,
                       minimized: minimized,
+                      absorbed: absorbed,
                       desktopWidget: desktopWidget,
                       windowOpacity: 1.0,
                     ),
@@ -606,6 +633,7 @@ class DesktopWindowFrame extends ConsumerWidget {
                       opacity: desktopWindowPresentationOpacity(
                         transparencyMode: theme.transparencyMode,
                         minimized: minimized,
+                        absorbed: absorbed,
                         desktopWidget: desktopWidget,
                         windowOpacity: windowOpacity,
                       ),
@@ -662,6 +690,9 @@ class DesktopWindowFrame extends ConsumerWidget {
                                     context.shellColors.windowFrameSurface,
                                 borderColor: border.color,
                                 borderWidth: border.plane ? 0 : border.width,
+                                shadowHoleOutset: border.plane
+                                    ? border.width
+                                    : 0.0,
                                 child: pluginFrame == null
                                     ? client
                                     : DesktopPluginWindowFrame(
@@ -997,6 +1028,7 @@ class DesktopAnimatedWindowPosition extends ConsumerStatefulWidget {
     required this.switching,
     this.desktopWidget = false,
     this.offscreenMinimized = false,
+    this.origin,
     required this.dragging,
     required this.resizing,
     required this.layoutPreviewing,
@@ -1019,6 +1051,9 @@ class DesktopAnimatedWindowPosition extends ConsumerStatefulWidget {
   final bool switching;
   final bool desktopWidget;
   final bool offscreenMinimized;
+
+  /// Where a restored window grows from, instead of where it rested.
+  final Rect? origin;
   final bool dragging;
   final bool resizing;
   final bool layoutPreviewing;
@@ -1098,7 +1133,7 @@ class _DesktopAnimatedWindowPositionState
       final translation = ref
           .read(desktopLiveWindowPlacementsProvider)
           .settleTranslation(widget.placementObjectId);
-      final scale = oldWidget.pixelAlignmentInsets == null
+      final scale = oldWidget.overview || oldWidget.pixelAlignmentInsets == null
           ? null
           : oldWidget.pixelGridScale ?? MediaQuery.devicePixelRatioOf(context);
       // The window was shown at whole pixels, not at the translation itself.
@@ -1211,12 +1246,15 @@ class _DesktopAnimatedWindowPositionState
             : previewMotionActive && widget.duration != Duration.zero
             ? Motion.layoutTileReflow
             : widget.duration);
+    final useOuterLiveTranslation =
+        dragResizeDuration != null || (widget.overview && widget.dragging);
     return RetainedAnimatedPositioned(
       duration: positionDuration,
       curve: _curve,
       rect: rect,
+      origin: widget.origin,
       originShift: _dragReleaseShift,
-      translation: dragResizeDuration != null ? liveTranslation : null,
+      translation: useOuterLiveTranslation ? liveTranslation : null,
       // SUPER+A and SUPER+Tab retain the real window geometry. Their live
       // texture, frame, shadow, and hit-test region move as one composited
       // layer instead of resizing and repainting on every animation tick.
@@ -1244,7 +1282,7 @@ class _DesktopAnimatedWindowPositionState
             completed: _overviewTransitionCompleted,
             child: RetainedTranslation(
               translation: liveTranslation,
-              enabled: widget.dragging && dragResizeDuration == null,
+              enabled: widget.dragging && !useOuterLiveTranslation,
               devicePixelRatio: pixelAlignmentInsets == null
                   ? null
                   : devicePixelRatio,

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use denial_core::topology::{OutputId, OutputTransform, PixelRect, PixelSize, RenderViewId};
 use denial_core::volition::{self, CommitId, PlaneCommit, PlaneProperties, Submission, Volition};
-use smithay::backend::drm::DrmDevice;
+use smithay::backend::drm::{DrmDevice, DrmError};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::reexports::calloop::ping::Ping;
 use tracing::{debug, info, warn};
@@ -18,6 +18,7 @@ use super::flutter_runtime::{
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
 use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator, is_amdgpu};
+use super::orientation_sensor::OutputFrames;
 use super::{
     DPMS_WAKE_TOPOLOGY_GRACE, PresentedOutput, RuntimeState, cpu_scheduling, render_audit_enabled,
 };
@@ -661,6 +662,13 @@ impl OutputPipelineFrames {
         self.ready.take()
     }
 
+    /// The newest frame drawn that is not on screen yet.
+    fn newest(&self) -> Option<&OutputFrame> {
+        self.ready
+            .as_ref()
+            .or_else(|| self.in_flight.as_ref().map(InFlightFrame::frame))
+    }
+
     fn has_work(&self) -> bool {
         self.ready.is_some() || self.in_flight.is_some()
     }
@@ -674,13 +682,31 @@ pub(super) struct PresentationStall {
     pub(super) elapsed: Duration,
 }
 
-fn presentation_stall_age(submitted_at: Instant, now: Instant) -> Option<Duration> {
-    let elapsed = now.saturating_duration_since(submitted_at);
-    (elapsed >= PRESENTATION_STALL_TIMEOUT).then_some(elapsed)
+/// How long a commit may take to reach the screen. A modeset powers a panel
+/// or trains a link first, and may hold the other outputs' flips meanwhile.
+const fn presentation_stall_timeout(modeset_in_flight: bool) -> Duration {
+    if modeset_in_flight {
+        DPMS_WAKE_RECOVERY_TIMEOUT
+    } else {
+        PRESENTATION_STALL_TIMEOUT
+    }
 }
 
-fn presentation_watchdog_remaining(submitted_at: Instant, now: Instant) -> Duration {
-    PRESENTATION_STALL_TIMEOUT.saturating_sub(now.saturating_duration_since(submitted_at))
+fn presentation_stall_age(
+    submitted_at: Instant,
+    now: Instant,
+    timeout: Duration,
+) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(submitted_at);
+    (elapsed >= timeout).then_some(elapsed)
+}
+
+fn presentation_watchdog_remaining(
+    submitted_at: Instant,
+    now: Instant,
+    timeout: Duration,
+) -> Duration {
+    timeout.saturating_sub(now.saturating_duration_since(submitted_at))
 }
 
 #[derive(Debug, Default)]
@@ -970,6 +996,8 @@ struct OutputPipeline {
     scanning_cursor: FrameCursor,
     frames: OutputPipelineFrames,
     powering_off: bool,
+    /// Set once the commit that turns the output off went to KMS.
+    kms_power_off: Option<KmsPowerOff>,
     wake_modeset: Option<WakeModeset>,
     wake_frame_pending: bool,
     request: PlaneCommit,
@@ -984,6 +1012,10 @@ struct OutputPipeline {
     /// Variable refresh: the panel waits for each frame, so there is no
     /// fixed edge for a late frame to miss.
     vrr: bool,
+    /// Minimum refresh rate (Hz) used to keep an idle variable refresh output
+    /// in range across seamless refresh switches; `None` when VRR is off or
+    /// KMS permanently refused idle repeats.
+    vrr_min_hz: Option<u32>,
     /// On a variable refresh output, how long the panel may go without a new
     /// frame before Denial shows the current one again (`refresh_idle_vrr`).
     vrr_hold: Option<Duration>,
@@ -1112,6 +1144,12 @@ fn pipeline_direct_bypass_eligible(inputs: DirectBypassPipelineInputs) -> bool {
 }
 
 impl OutputPipeline {
+    /// Whether KMS is powering this output's panel up or down.
+    fn modeset_in_flight(&self) -> bool {
+        matches!(self.kms_power_off, Some(KmsPowerOff::InFlight(_)))
+            || (self.wake_frame_pending && self.frames.in_flight.is_some())
+    }
+
     /// Updates the unsignaled-commit latch (`ScanoutLatch`) to match `direct`.
     fn sync_latched(&mut self, direct: Option<&denial_stagecraft::plane_candidates::Direct>) {
         let latch = direct
@@ -1213,6 +1251,27 @@ impl OutputPipeline {
             None => due,
         })
     }
+
+    /// Recomputes `vrr_hold` after a seamless refresh switch (`switch.presented()`)
+    /// or wake modeset reset (`switch.reset()`) and clears any stale retry backoff.
+    fn update_vrr_hold_for_mode(&mut self, mode: &Mode) {
+        update_vrr_hold_fields(
+            self.vrr_min_hz,
+            mode,
+            &mut self.vrr_hold,
+            &mut self.vrr_retry_at,
+        );
+    }
+
+    /// Permanently disables idle VRR repeats after a non-transient KMS refusal
+    /// so later refresh switches do not re-enable them.
+    fn refuse_idle_vrr(&mut self) {
+        refuse_idle_vrr_fields(
+            &mut self.vrr_min_hz,
+            &mut self.vrr_hold,
+            &mut self.vrr_retry_at,
+        );
+    }
 }
 
 /// Room before the panel's longest wait, for the refresh to reach KMS.
@@ -1226,9 +1285,9 @@ const VRR_FALLBACK_MINIMUM_HZ: u32 = 60;
 /// driver's low frame rate compensation, which repeats frames on its own
 /// schedule; the first frames after the wait then miss a refresh. Showing
 /// the current frame again just inside the minimum keeps the panel in range.
-fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
+fn vrr_hold_config(scanout: &Scanout) -> (Option<u32>, Option<Duration>) {
     if !scanout.output.vrr_enabled {
-        return None;
+        return (None, None);
     }
     let edid = crate::output_color::minimum_refresh(scanout.surface.device_fd(), scanout.output.id);
     let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ);
@@ -1249,7 +1308,28 @@ fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
             "variable refresh output keeps no idle repeat: its minimum is its mode's rate"
         ),
     }
-    hold
+    (Some(minimum), hold)
+}
+
+fn update_vrr_hold_fields(
+    vrr_min_hz: Option<u32>,
+    mode: &Mode,
+    vrr_hold: &mut Option<Duration>,
+    vrr_retry_at: &mut Option<Instant>,
+) {
+    let refresh = crate::presentation_clock::mode_timing(mode).refresh;
+    *vrr_hold = vrr_min_hz.and_then(|minimum| idle_vrr_hold(minimum, refresh));
+    *vrr_retry_at = None;
+}
+
+fn refuse_idle_vrr_fields(
+    vrr_min_hz: &mut Option<u32>,
+    vrr_hold: &mut Option<Duration>,
+    vrr_retry_at: &mut Option<Instant>,
+) {
+    *vrr_min_hz = None;
+    *vrr_hold = None;
+    *vrr_retry_at = None;
 }
 
 /// How long an idle variable refresh output shows one frame before it is
@@ -1293,6 +1373,40 @@ impl WakeModeset {
             first_failure,
             recovery_required: now.saturating_duration_since(failed_since)
                 >= DPMS_WAKE_RECOVERY_TIMEOUT,
+        }
+    }
+}
+
+/// How far KMS is with turning an output off. The output stays in the
+/// scheduler, and lit to the rest of Denial, until its panel is dark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KmsPowerOff {
+    /// KMS took the commit then; its page-flip event is still to come.
+    InFlight(Instant),
+    Dark,
+}
+
+impl KmsPowerOff {
+    /// Takes the CRTC's page-flip event, if it is the one that ends the
+    /// power-off: how long the panel took. No frame is in flight then, and
+    /// none may be retired by it.
+    fn completed(&mut self, now: Instant) -> Option<Duration> {
+        let Self::InFlight(since) = *self else {
+            return None;
+        };
+        *self = Self::Dark;
+        Some(now.saturating_duration_since(since))
+    }
+
+    /// Whether the panel is dark, or KMS had its time to say so: a dark
+    /// output has no frozen frame to recover, and a wake must not wait for
+    /// an event that never comes.
+    fn over(&self, now: Instant) -> bool {
+        match *self {
+            Self::InFlight(since) => {
+                presentation_stall_age(since, now, presentation_stall_timeout(true)).is_some()
+            }
+            Self::Dark => true,
         }
     }
 }
@@ -2294,8 +2408,7 @@ impl OutputScheduler {
                         %error,
                         "idle variable refresh repeat refused; the panel may fall below its range"
                     );
-                    pipeline.vrr_hold = None;
-                    pipeline.vrr_retry_at = None;
+                    pipeline.refuse_idle_vrr();
                 }
             }
         }
@@ -2404,6 +2517,7 @@ impl OutputScheduler {
                     pool.render_view_id.get(),
                     !is_amdgpu(scanout.surface.device_fd()),
                 );
+                let (vrr_min_hz, vrr_hold) = vrr_hold_config(scanout);
                 Ok(OutputPipeline {
                     cursor: HardwareCursor::discover(scanout),
                     planes: PlaneProbe::new(scanout),
@@ -2418,6 +2532,7 @@ impl OutputScheduler {
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
+                    kms_power_off: None,
                     wake_modeset: None,
                     wake_frame_pending: false,
                     request: plane_commit(scanout, pool.size)?,
@@ -2426,7 +2541,8 @@ impl OutputScheduler {
                     latch_lead: AdaptiveSubmitLead::default(),
                     last_presented_edge: None,
                     vrr: scanout.output.vrr_enabled,
-                    vrr_hold: vrr_hold(scanout),
+                    vrr_min_hz,
+                    vrr_hold,
                     vrr_retry_at: None,
                     last_scanout_at: Instant::now(),
                     crtc_lut: CrtcLut::default(),
@@ -3739,10 +3855,19 @@ impl OutputScheduler {
                     .ok_or("DPMS wake output lost its native buffer pool")?;
                 let state = output_plane_state(scanout, framebuffer, pool.size);
                 let queued_at = frame.delivery.is_some().then(Instant::now);
-                let transition = scanout
-                    .surface
-                    .test_state([state.clone()], true)
-                    .and_then(|()| scanout.surface.commit([state], true));
+                // Powering a panel up takes a quarter of a second or more,
+                // which a blocking commit would spend in this thread.
+                let transition = scanout.begin_power_on(&state).or_else(|reason| {
+                    debug!(
+                        output = scanout.output.name,
+                        %reason,
+                        "powering on the output with a blocking commit"
+                    );
+                    scanout
+                        .surface
+                        .test_state([state.clone()], true)
+                        .and_then(|()| scanout.surface.commit([state], true))
+                });
                 if let Err(error) = transition {
                     let wake = pipeline
                         .wake_modeset
@@ -3785,7 +3910,7 @@ impl OutputScheduler {
                 debug_assert_eq!(submitted_frame, frame_index);
                 pipeline.wake_modeset = None;
                 pipeline.latch_lead.reset();
-                // Smithay's commit set the user's mode.
+                // The commit set the user's mode.
                 if let Some(mode) = refresh
                     .iter_mut()
                     .find(|(id, _)| *id == pipeline.output_id)
@@ -3793,6 +3918,7 @@ impl OutputScheduler {
                 {
                     pipeline.blanking =
                         crate::presentation_clock::mode_timing(&mode).blanking_limit;
+                    pipeline.update_vrr_hold_for_mode(&mode);
                     refresh_changes.push((pipeline.output_id, mode));
                 }
                 ready_fence.release_user()?;
@@ -4017,6 +4143,9 @@ impl OutputScheduler {
                 ready_fence.fence = Arc::into_inner(fence);
             }
         }
+        if !directly_submitted.is_empty() {
+            self.volition.note_modeset(true);
+        }
         if let Some(frontend) = events.wayland.as_mut()
             && !directly_submitted.is_empty()
         {
@@ -4126,6 +4255,7 @@ impl OutputScheduler {
         }
         let mut processing_error = None;
         let mut feedback_delivered = false;
+        let mut modeset_ended = false;
         // Process only the completions present when this pass began. A
         // completion deferred behind Volition's independent Submitted queue
         // must remain queued for the next calloop dispatch instead of being
@@ -4142,6 +4272,19 @@ impl OutputScheduler {
                 continue;
             };
             let pipeline = &mut self.pipelines[pipeline_index];
+            if let Some(took) = pipeline
+                .kms_power_off
+                .as_mut()
+                .and_then(|power_off| power_off.completed(Instant::now()))
+            {
+                modeset_ended = true;
+                info!(
+                    output = scanouts[pipeline.scanout_index].output.name,
+                    took_ms = took.as_millis(),
+                    "KMS finished powering off the output"
+                );
+                continue;
+            }
             let presented = match pipeline.frames.retire_completion() {
                 CompletionRetirement::Retired(frame) => frame,
                 CompletionRetirement::Deferred => {
@@ -4165,6 +4308,7 @@ impl OutputScheduler {
             {
                 switched_blanking =
                     Some(crate::presentation_clock::mode_timing(&mode).blanking_limit);
+                pipeline.update_vrr_hold_for_mode(&mode);
                 self.refresh_changes.push((output_id, mode));
             }
             let previous = pipeline.scanning;
@@ -4214,7 +4358,14 @@ impl OutputScheduler {
                 frontend
                     .screencopy_output_presented(pipeline.output_id, presented.capture_revision);
             }
-            pipeline.wake_frame_pending = false;
+            if std::mem::take(&mut pipeline.wake_frame_pending) {
+                modeset_ended = true;
+                info!(
+                    output = scanouts[pipeline.scanout_index].output.name,
+                    took_ms = presented.submitted_at.elapsed().as_millis(),
+                    "KMS finished powering on the output"
+                );
+            }
 
             // A missed edge can leave the already-rendered successor targeting
             // the edge which just completed. Submitting that generation now
@@ -4393,6 +4544,9 @@ impl OutputScheduler {
             self.presented_outputs.push(presentation);
             self.presented_frames = self.presented_frames.saturating_add(1);
         }
+        if modeset_ended {
+            self.volition.note_modeset(self.modeset_in_flight());
+        }
         if feedback_delivered {
             events.frontend_mut().display_handle.flush_clients()?;
         }
@@ -4490,9 +4644,10 @@ impl OutputScheduler {
     /// let its supervisor start a fresh graphics stack instead of displaying
     /// one frozen frame.
     pub(super) fn presentation_stall(&self, now: Instant) -> Option<PresentationStall> {
+        let timeout = presentation_stall_timeout(self.modeset_in_flight());
         self.pipelines.iter().find_map(|pipeline| {
             let (frame, since) = pipeline.frames.in_flight_since()?;
-            let elapsed = presentation_stall_age(since, now)?;
+            let elapsed = presentation_stall_age(since, now, timeout)?;
             Some(PresentationStall {
                 scanout_index: pipeline.scanout_index,
                 framebuffer_index: frame.index,
@@ -4510,11 +4665,21 @@ impl OutputScheduler {
         now: Instant,
         timeout: Duration,
     ) -> Duration {
+        let stall = presentation_stall_timeout(self.modeset_in_flight());
         self.pipelines
             .iter()
-            .filter_map(|pipeline| pipeline.frames.in_flight_since())
-            .map(|(_, since)| presentation_watchdog_remaining(since, now))
+            .filter_map(|pipeline| match pipeline.kms_power_off {
+                Some(KmsPowerOff::InFlight(since)) => Some(since),
+                _ => pipeline.frames.in_flight_since().map(|(_, since)| since),
+            })
+            .map(|since| presentation_watchdog_remaining(since, now, stall))
             .fold(timeout, Duration::min)
+    }
+
+    /// Whether KMS is powering an output up or down. A blocking commit would
+    /// wait for it then.
+    pub(super) fn modeset_in_flight(&self) -> bool {
+        self.pipelines.iter().any(OutputPipeline::modeset_in_flight)
     }
 
     pub(super) fn shutdown_volition(&mut self) {
@@ -4524,7 +4689,7 @@ impl OutputScheduler {
     pub(super) fn has_pending_scanout_work(&self) -> bool {
         self.pipelines
             .iter()
-            .any(|pipeline| pipeline.frames.has_work())
+            .any(|pipeline| pipeline.frames.has_work() || pipeline.kms_power_off.is_some())
     }
 
     pub(super) fn begin_power_off(
@@ -4562,6 +4727,63 @@ impl OutputScheduler {
         }
         let submitted = pipeline.frames.in_flight.is_some();
         Ok(submitted)
+    }
+
+    /// Turns `output` off in KMS, once `begin_power_off` found it idle. The
+    /// panel takes a quarter of a second or more, so the commit does not wait
+    /// for it; `powered_off_output` names the output once it is dark.
+    pub(super) fn submit_power_off(
+        &mut self,
+        output: OutputId,
+        scanouts: &[Scanout],
+    ) -> Result<(), DrmError> {
+        let Some(pipeline) = self
+            .pipelines
+            .iter_mut()
+            .find(|pipeline| pipeline.output_id == output)
+        else {
+            return Ok(());
+        };
+        let scanout = &scanouts[pipeline.scanout_index];
+        pipeline.kms_power_off = Some(if pipeline.wake_modeset.is_some() {
+            // The frame that was to light it never reached KMS.
+            KmsPowerOff::Dark
+        } else {
+            let cursor = pipeline.cursor.as_ref().map(HardwareCursor::plane);
+            match scanout.begin_power_off(cursor) {
+                Ok(()) => KmsPowerOff::InFlight(Instant::now()),
+                Err(reason) => {
+                    debug!(
+                        output = scanout.output.name,
+                        %reason,
+                        "powering off the output with a blocking commit"
+                    );
+                    scanout.power_off()?;
+                    KmsPowerOff::Dark
+                }
+            }
+        });
+        self.volition.note_modeset(self.modeset_in_flight());
+        Ok(())
+    }
+
+    /// Whether an output's panel is on its way up or down, or dark and still
+    /// to be taken by `powered_off_output`. Whatever decides about display
+    /// power waits meanwhile: it only ever meets outputs that are lit or dark.
+    pub(super) fn switching_power(&self) -> bool {
+        self.modeset_in_flight()
+            || self
+                .pipelines
+                .iter()
+                .any(|pipeline| pipeline.kms_power_off.is_some())
+    }
+
+    /// An output KMS turned off, for the caller to hand to `power_off`.
+    pub(super) fn powered_off_output(&self, now: Instant) -> Option<OutputId> {
+        self.pipelines
+            .iter()
+            .find(|pipeline| pipeline.kms_power_off.is_some_and(|off| off.over(now)))
+            .map(|pipeline| pipeline.output_id)
     }
 
     pub(super) fn cancel_power_off(&mut self, output: OutputId, scanouts: &[Scanout]) {
@@ -4657,6 +4879,13 @@ impl OutputScheduler {
         }
 
         let mut pipeline = self.pipelines.remove(index);
+        if matches!(pipeline.kms_power_off, Some(KmsPowerOff::InFlight(_))) {
+            warn!(
+                output = scanouts[pipeline.scanout_index].output.name,
+                "KMS never said that the output it powered off is dark"
+            );
+            self.volition.note_modeset(self.modeset_in_flight());
+        }
         if let Some(ready) = pipeline.frames.take_ready() {
             let fences = self
                 .ready_fences
@@ -4752,6 +4981,27 @@ impl OutputScheduler {
         })
     }
 
+    /// How far `output` is with its frames, `drawing` while the renderer
+    /// draws one. An output that is off has none.
+    pub(super) fn output_frames(&self, output: OutputId, drawing: bool) -> OutputFrames {
+        let pipeline = self
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.output_id == output);
+        OutputFrames {
+            drawing,
+            queued: pipeline.is_some_and(|pipeline| pipeline.frames.has_work()),
+            direct: pipeline.is_some_and(|pipeline| {
+                !pipeline.powering_off
+                    && pipeline
+                        .frames
+                        .newest()
+                        .map_or(&pipeline.scanning_direct, |frame| &frame.direct)
+                        .is_some()
+            }),
+        }
+    }
+
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
         self.pipelines
             .iter()
@@ -4762,17 +5012,6 @@ impl OutputScheduler {
                     .iter()
                     .find_map(|(candidate, index)| (*candidate == output).then_some(*index))
             })
-    }
-
-    pub(super) fn scanning_framebuffer_index(
-        &self,
-        output: OutputId,
-        scanouts: &[Scanout],
-    ) -> Option<usize> {
-        self.pipelines
-            .iter()
-            .find(|pipeline| scanouts[pipeline.scanout_index].output.id == output)
-            .map(|pipeline| pipeline.scanning)
     }
 
     pub(super) fn power_on(
@@ -4812,6 +5051,7 @@ impl OutputScheduler {
             pool.render_view_id.get(),
             !is_amdgpu(output.surface.device_fd()),
         );
+        let (vrr_min_hz, vrr_hold) = vrr_hold_config(output);
         self.pipelines.push(OutputPipeline {
             cursor: HardwareCursor::discover(output),
             planes: PlaneProbe::new(output),
@@ -4826,6 +5066,7 @@ impl OutputScheduler {
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
+            kms_power_off: None,
             wake_modeset: Some(WakeModeset::new(Instant::now())),
             wake_frame_pending: true,
             request: plane_commit(output, pool.size)?,
@@ -4833,7 +5074,8 @@ impl OutputScheduler {
             latch_lead: AdaptiveSubmitLead::default(),
             last_presented_edge: None,
             vrr: output.output.vrr_enabled,
-            vrr_hold: vrr_hold(output),
+            vrr_min_hz,
+            vrr_hold,
             vrr_retry_at: None,
             last_scanout_at: Instant::now(),
             crtc_lut: CrtcLut::default(),
@@ -5485,12 +5727,51 @@ mod submit_lead_tests {
             .expect("scheduled frame must be visible to watchdog");
         assert_eq!(frame.index, 0);
         assert_eq!(since, t0);
-        assert!(presentation_stall_age(since, t0 + Duration::from_secs(1)).is_none());
+        let timeout = presentation_stall_timeout(false);
+        assert!(presentation_stall_age(since, t0 + Duration::from_secs(1), timeout).is_none());
         assert_eq!(
-            presentation_watchdog_remaining(since, t0 + Duration::from_millis(500)),
+            presentation_watchdog_remaining(since, t0 + Duration::from_millis(500), timeout),
             Duration::from_millis(1_500)
         );
-        assert!(presentation_stall_age(since, t0 + PRESENTATION_STALL_TIMEOUT).is_some());
+        assert!(presentation_stall_age(since, t0 + timeout, timeout).is_some());
+    }
+
+    #[test]
+    fn a_slow_panel_is_no_presentation_stall() {
+        let t0 = Instant::now();
+        let slow = t0 + Duration::from_secs(3);
+        assert!(presentation_stall_age(t0, slow, presentation_stall_timeout(false)).is_some());
+        assert!(presentation_stall_age(t0, slow, presentation_stall_timeout(true)).is_none());
+        assert!(
+            presentation_stall_age(
+                t0,
+                t0 + DPMS_WAKE_RECOVERY_TIMEOUT,
+                presentation_stall_timeout(true)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_power_off_ends_with_its_own_page_flip_event() {
+        let t0 = Instant::now();
+        let dark = t0 + Duration::from_millis(300);
+        let mut off = KmsPowerOff::InFlight(t0);
+        // The loop goes on meanwhile, and the output still counts as lit.
+        assert!(!off.over(t0 + Duration::from_millis(299)));
+        assert_eq!(off.completed(dark), Some(Duration::from_millis(300)));
+        assert!(off.over(dark));
+        // A later event on the CRTC is a frame's.
+        assert_eq!(off.completed(dark), None);
+    }
+
+    #[test]
+    fn a_power_off_without_an_event_does_not_hold_the_next_wake() {
+        let t0 = Instant::now();
+        let off = KmsPowerOff::InFlight(t0);
+        let limit = t0 + DPMS_WAKE_RECOVERY_TIMEOUT;
+        assert!(!off.over(limit - Duration::from_millis(1)));
+        assert!(off.over(limit));
     }
 
     #[test]
@@ -6004,6 +6285,22 @@ mod direct_bypass_tests {
     }
 
     #[test]
+    fn the_newest_frame_is_the_one_a_flip_shows_last() {
+        let mut frames = OutputPipelineFrames::default();
+        assert!(frames.newest().is_none());
+        frames.in_flight = Some(InFlightFrame::Submitted(test_output_frame_with_direct(
+            None,
+        )));
+        assert!(frames.newest().is_some_and(|frame| frame.direct.is_none()));
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                None, None, None,
+            ))))
+            .expect("the ready slot is free");
+        assert!(frames.newest().is_some_and(|frame| frame.direct.is_some()));
+    }
+
+    #[test]
     fn retained_replay_eligibility_supports_underlay_direct_holds() {
         let whole = [0, 0, 256, 256];
         let strip_rect = [0, 224, 256, 256];
@@ -6170,7 +6467,24 @@ mod direct_bypass_tests {
 mod idle_vrr_hold_tests {
     use super::*;
 
+    const ONE_TWENTY_HZ: Duration = Duration::from_nanos(8_333_333);
     const SIXTY_HZ: Duration = Duration::from_nanos(16_666_667);
+    const FORTY_EIGHT_HZ: Duration = Duration::from_nanos(20_833_333);
+    const THIRTY_HZ: Duration = Duration::from_nanos(33_333_333);
+
+    fn pudding_mode(vfp: u16) -> Mode {
+        let mut raw = drm_ffi::drm_mode_modeinfo::default();
+        raw.clock = 452_424;
+        raw.hdisplay = 1220;
+        raw.hsync_start = 1220 + 62;
+        raw.hsync_end = 1220 + 62 + 16;
+        raw.htotal = 1220 + 62 + 16 + 80;
+        raw.vdisplay = 2656;
+        raw.vsync_start = 2656 + vfp;
+        raw.vsync_end = 2656 + vfp + 2;
+        raw.vtotal = 2656 + vfp + 2 + 25;
+        Mode::from(raw)
+    }
 
     #[test]
     fn a_panel_whose_minimum_is_its_mode_rate_keeps_no_idle_repeat() {
@@ -6178,6 +6492,7 @@ mod idle_vrr_hold_tests {
         // would land before each refresh (#388).
         assert_eq!(idle_vrr_hold(60, Some(SIXTY_HZ)), None);
         assert_eq!(idle_vrr_hold(90, Some(SIXTY_HZ)), None);
+        assert_eq!(idle_vrr_hold(30, Some(THIRTY_HZ)), None);
     }
 
     #[test]
@@ -6186,7 +6501,79 @@ mod idle_vrr_hold_tests {
         assert!(hold > SIXTY_HZ && hold < Duration::from_millis(19));
         let hold = idle_vrr_hold(60, Some(Duration::from_nanos(6_944_444))).unwrap();
         assert!(hold > Duration::from_millis(14) && hold < Duration::from_millis(15));
+        for period in [ONE_TWENTY_HZ, SIXTY_HZ, FORTY_EIGHT_HZ] {
+            let hold = idle_vrr_hold(30, Some(period)).unwrap();
+            assert!(hold > Duration::from_millis(31) && hold < Duration::from_millis(32));
+        }
         assert!(idle_vrr_hold(48, None).is_some());
+    }
+
+    #[test]
+    fn refresh_switch_recomputes_vrr_hold_and_clears_retry_backoff() {
+        let mode_120 = pudding_mode(53);
+        let mode_60 = pudding_mode(2789);
+        let mode_48 = pudding_mode(4157);
+        let mode_30 = pudding_mode(8261);
+
+        let vrr_min_hz = Some(30);
+        let mut vrr_hold = None;
+        let mut vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+
+        // Initial 120 Hz mode: ~31.33 ms idle hold.
+        update_vrr_hold_fields(vrr_min_hz, &mode_120, &mut vrr_hold, &mut vrr_retry_at);
+        let hold_120 = vrr_hold.expect("120 Hz has room down to 30 Hz");
+        assert!(hold_120 > Duration::from_millis(31) && hold_120 < Duration::from_millis(32));
+        assert_eq!(vrr_retry_at, None);
+
+        // Switch presented at 30 Hz: hold must drop to None so idle repeats do
+        // not fire before each 33.33 ms frame finishes, and retry backoff clears.
+        vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+        update_vrr_hold_fields(vrr_min_hz, &mode_30, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, None);
+        assert_eq!(vrr_retry_at, None);
+
+        // Switch presented at 48 Hz / 60 Hz restores the ~31.33 ms hold.
+        update_vrr_hold_fields(vrr_min_hz, &mode_48, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, Some(hold_120));
+        update_vrr_hold_fields(vrr_min_hz, &mode_60, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, Some(hold_120));
+
+        // Wake modeset reset back to 120 Hz from 30 Hz restores the hold and
+        // clears any pending retry backoff.
+        update_vrr_hold_fields(vrr_min_hz, &mode_30, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, None);
+        vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+        update_vrr_hold_fields(vrr_min_hz, &mode_120, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, Some(hold_120));
+        assert_eq!(vrr_retry_at, None);
+    }
+
+    #[test]
+    fn permanent_kms_refusal_clears_vrr_min_hz_across_subsequent_refresh_switches() {
+        let mode_120 = pudding_mode(53);
+        let mode_60 = pudding_mode(2789);
+        let mode_30 = pudding_mode(8261);
+
+        let mut vrr_min_hz = Some(30);
+        let mut vrr_hold = None;
+        let mut vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+
+        update_vrr_hold_fields(vrr_min_hz, &mode_120, &mut vrr_hold, &mut vrr_retry_at);
+        assert!(vrr_hold.is_some());
+
+        // Permanent KMS refusal clears minimum, hold, and retry backoff.
+        vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+        refuse_idle_vrr_fields(&mut vrr_min_hz, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_min_hz, None);
+        assert_eq!(vrr_hold, None);
+        assert_eq!(vrr_retry_at, None);
+
+        // Subsequent presented switches and wake resets must not re-enable idle repeats.
+        for mode in [&mode_30, &mode_60, &mode_120] {
+            update_vrr_hold_fields(vrr_min_hz, mode, &mut vrr_hold, &mut vrr_retry_at);
+            assert_eq!(vrr_hold, None);
+            assert_eq!(vrr_retry_at, None);
+        }
     }
 }
 

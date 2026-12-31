@@ -287,12 +287,14 @@ from the effective document at `$XDG_RUNTIME_DIR/denial/settings.json`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `sound.silent` | `false` | Calls and notifications vibrate and make no sound, whatever their volumes; alarms, timers and media keep theirs |
 | `sound.ringtone` | `""` | Tone of incoming calls; Phonewave's calls-manager plays it |
 | `sound.ringVolume` | `0.8` | Ring volume, 0 to 1 |
-| `sound.vibrateForCalls` | `true` | Whether an incoming call vibrates |
+| `sound.vibrateForCalls` | `true` | Whether an incoming call vibrates; in silent mode every call does |
 | `sound.messageTone` | `""` | Tone of new messages, which the Messages notifier hands to deniald with each message |
 | `sound.notificationTone` | `""` | Tone of other notifications; deniald plays it |
 | `sound.notificationVolume` | `0.6` | Volume of messages and notifications, 0 to 1 |
+| `sound.notificationVibration` | `1` | How strongly notifications vibrate, 0 to 1: Android's always, Denial's own in silent mode |
 | `sound.alarmVolume` | `0.8` | Volume of alarms and timers, 0.15 to 1: it is never silent |
 | `sound.alarmTone` | `""` | Tone a new alarm starts with in Clock |
 
@@ -533,21 +535,25 @@ windows, built when asked: nothing is kept or counted per frame for it.
   process the window names) and may be null. `output` is the connector the
   window is on.
 - `frames` is how often the window gets frame callbacks: `output` on every
-  frame of its output, `once_a_second` while the composer hides all of it,
-  `none` while it is minimized on the phone, until it is restored. `paused`
+  frame of its output, `throttled` while it sits on an inactive workspace
+  outside workspace overview (`layout.offWorkspaceFrameRate`, 30 Hz by default),
+  `once_a_second` while the composer hides all of it, `none` while it is
+  minimized on the phone, until it is restored. `paused`
   is `frames == "none"`: minimized windows on the desktop and on a desk next
   to the phone keep drawing. `locked` means the lock screen covers the window
   and keeps it suspended.
 - `idle_inhibitors` lists every idle inhibitor: `why` is `wayland` for a
   surface's inhibitor, with its window and process, and `dbus` for apps that
-  asked through the inhibit portal, which names neither, and `motion` for the
-  focused full-screen window while what it shows moves. A Wayland inhibitor
-  is `active` only while its window is shown and not minimized.
+  asked through the inhibit portal, which names neither, `motion` for the
+  focused full-screen window while what it shows moves, and `user` while the
+  user holds the screen on with the "Stay awake" quick tile. A Wayland
+  inhibitor is `active` only while its window is shown and not minimized.
 - `sleep_holds` lists what keeps the system awake while the screen still goes
   dark and locks: `sound` for each stream that plays to the user, `recording`
   for each that records from a microphone, with its app and process, `dbus`
-  for apps that hold suspend through the inhibit portal, and `logind` while a
-  systemd-logind `sleep` block inhibitor is active.
+  for apps that hold suspend through the inhibit portal, `logind` while a
+  systemd-logind `sleep` block inhibitor is active, and on a phone or tablet
+  `call` during a phone call and `charger` while a charger is connected.
 - `game` is the focused fullscreen window the CPU floors treat as a game, or
   null. `floors` are the `sched_util_min` and `sched_util_max` its threads
   have now; empty while the CPU hints are off or have set none.
@@ -686,9 +692,12 @@ Closing the connection cancels the recording; nothing is answered then.
 titles and labels in the shell's language. A row is
 `{id,label,description,kind,initial}`; `kind` is `switch`, `slider` (with `min`,
 `max`, `unit` and an optional `step`), `choice` (with `choices`, an array of
-`{value,label}`) or `text`. The user's value is `plugins.<row id>` in the
+`{value,label}`), `text` or `color`. The user's value is `plugins.<row id>` in the
 settings document, where the ID is one key, dot included. Without it the value
 is `initial`.
+
+A `color` is kept as `#rrggbb`, and as an empty string once the user goes back to
+none. It has no `initial`; its `none` is what to call it without a color.
 
 A row of kind `page` opens a page of its own. It has `rows`, of the kinds above,
 and no value. Its optional `on` is `{id,initial}`, a switch that turns what the

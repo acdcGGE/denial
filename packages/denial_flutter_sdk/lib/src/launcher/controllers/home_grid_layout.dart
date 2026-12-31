@@ -45,8 +45,17 @@ class HomeGridLayout {
   static const int minRows = 3;
   static const int maxRows = 16;
 
-  /// Column count so tiles stay at or under [maxTileWidth].
-  static int columnsForViewport(double width) {
+  /// The narrowest cell a chosen column count makes: an icon shrinks to it
+  /// and stays easy to hit.
+  static const double minTileWidth = 64;
+
+  /// Column count so tiles stay at or under [maxTileWidth], or [chosen] as
+  /// far as its tiles stay at or above [minTileWidth]; 0 chooses none.
+  static int columnsForViewport(double width, {int chosen = 0}) {
+    if (chosen > 0) {
+      final fitting = (width + gridGap) ~/ (minTileWidth + gridGap);
+      return math.min(chosen, math.max(1, fitting));
+    }
     final cols = ((width + gridGap) / (maxTileWidth + gridGap)).ceil();
     return cols.clamp(4, 14).toInt();
   }
@@ -94,7 +103,6 @@ class HomeGridLayout {
     Set<String> offHome = const {},
   }) {
     final appsById = _appItemsById(apps, localApps);
-    final clock = HomeGridItem.clock();
     // Apps off home stay off it, wherever the saved layout had them.
     final used = <String>{...offHome};
     var slots = <HomeGridItem?>[];
@@ -104,12 +112,10 @@ class HomeGridLayout {
       if (slot == null || used.contains(slot.id)) {
         continue;
       }
+      final clock = HomeGridItem.savedClock(slot);
       final HomeGridItem? item;
-      if (slot.id == HomeGridItem.clockId) {
-        item = clock.resize(
-          colSpan: slot.colSpan ?? clock.colSpan,
-          rowSpan: slot.rowSpan ?? clock.rowSpan,
-        );
+      if (clock != null) {
+        item = clock;
       } else if (slot.id.startsWith(HomeGridItem.widgetIdPrefix) &&
           slot.instanceId != null &&
           slot.providerId != null &&
@@ -145,8 +151,9 @@ class HomeGridLayout {
         ..addAll(item.apps.map((app) => app.id));
     }
 
-    if (!used.contains(clock.id)) {
-      slots = placeItemInFirstFreeSlot(slots, clock);
+    // Home always has a clock.
+    if (clocksIn(slots).isEmpty) {
+      slots = placeItemInFirstFreeSlot(slots, HomeGridItem.clock());
     }
     for (final item in appsById.values) {
       if (used.contains(item.id)) {
@@ -336,6 +343,103 @@ class HomeGridLayout {
     return next;
   }
 
+  /// What [action] returns with the grid as [grid], which slots laid out for
+  /// other columns than the shown ones need.
+  static T inGrid<T>(HomeGridSize? grid, T Function() action) {
+    if (grid == null) return action();
+    final shown = (columns: columns, rows: rows);
+    columns = grid.columns;
+    rows = grid.rows;
+    try {
+      return action();
+    } finally {
+      columns = shown.columns;
+      rows = shown.rows;
+    }
+  }
+
+  /// [slots], laid out for [from], moved into the current grid. Every page
+  /// keeps its items: those of its bottom row stay there, closing up when it
+  /// got too short, and the others follow each other in order above it, or
+  /// stay in their cells when only the rows changed. Items that no longer fit
+  /// go before the next page's.
+  static List<HomeGridItem?> regrid(
+    List<HomeGridItem?> slots,
+    HomeGridSize from,
+  ) {
+    final pageRows = math.max(1, rows);
+    final upperRows = pageRows < 2 ? pageRows : pageRows - 1;
+    final pageSize = columns * pageRows;
+    final fromPageSize = from.columns * from.rows;
+    final keepsCells = from.columns == columns;
+    final kept = <int, HomeGridItem>{};
+    final pages = <({List<HomeGridItem> above, Map<int, HomeGridItem> bottom})>[
+      for (var start = 0; start < slots.length; start += fromPageSize)
+        (above: [], bottom: {}),
+    ];
+    for (final (index, slot) in slots.indexed) {
+      if (slot == null) continue;
+      final page = pages[index ~/ fromPageSize];
+      final item = fitItem(slot, pageSize: pageSize);
+      final row = index % fromPageSize ~/ from.columns;
+      if (rows >= 2 && from.rows >= 2 && row == from.rows - 1) {
+        page.bottom[index % from.columns] = item;
+      } else if (keepsCells && row < upperRows) {
+        kept[index ~/ fromPageSize * pageSize + index % fromPageSize] = item;
+      } else {
+        page.above.add(item);
+      }
+    }
+
+    var next = <HomeGridItem?>[];
+    void put(int index, HomeGridItem item) {
+      next = ensureListLength(next, cellsFor(index, item).last + 1);
+      next[index] = item;
+    }
+
+    for (final (page, (:above, :bottom)) in pages.indexed) {
+      final start = (page + 1) * pageSize - columns;
+      final short = bottom.entries.any(
+        (entry) => entry.key + entry.value.colSpan > columns,
+      );
+      var free = 0;
+      for (final MapEntry(key: column, value: item) in bottom.entries) {
+        final index = start + (short ? free : column);
+        if (canPlaceAt(next, index, item, pageSize, ignoreAnchors: const {})) {
+          put(index, item);
+          free += item.colSpan;
+        } else {
+          above.add(item);
+        }
+      }
+    }
+    for (final MapEntry(key: index, value: item) in kept.entries) {
+      if (canPlaceAt(next, index, item, pageSize, ignoreAnchors: const {})) {
+        put(index, item);
+      } else {
+        pages[index ~/ pageSize].above.add(item);
+      }
+    }
+    var index = 0;
+    for (final (page, (:above, bottom: _)) in pages.indexed) {
+      index = math.max(index, page * pageSize);
+      for (final item in above) {
+        final target =
+            _findReflowSlot(
+              next,
+              index,
+              item,
+              pageSize,
+              aboveBottomRow: true,
+            ) ??
+            math.max(index, _occupiedEnd(next));
+        put(target, item);
+        index = target + 1;
+      }
+    }
+    return next;
+  }
+
   // Placement ----------------------------------------------------------------
 
   static List<HomeGridItem?> placeItemAt(
@@ -371,26 +475,20 @@ class HomeGridLayout {
     return placeItemAfter(slots, start, fitItem(item, pageSize: pageSize));
   }
 
-  /// Removes every slot matching widget [instanceId]. Returns null if absent.
-  static List<HomeGridItem?>? removeWidget(
-    List<HomeGridItem?> slots,
-    String instanceId,
-  ) {
-    var removed = false;
-    final next = <HomeGridItem?>[
-      for (final slot in slots)
-        if (slot != null &&
-            slot.isWidget &&
-            slot.widgetInstanceId == instanceId) ...[
-          (() {
-            removed = true;
-            return null;
-          })(),
-        ] else
-          slot,
-    ];
-    return removed ? next : null;
+  /// Removes every slot with item [id]. Returns null if absent.
+  static List<HomeGridItem?>? removeItem(List<HomeGridItem?> slots, String id) {
+    if (!slots.any((item) => item?.id == id)) return null;
+    return [for (final item in slots) item?.id == id ? null : item];
   }
+
+  /// Whether [item] can be removed: a widget, or a clock beside another. Home
+  /// keeps its last clock.
+  static bool canRemove(List<HomeGridItem?> slots, HomeGridItem item) =>
+      item.isWidget || item.isClock && clocksIn(slots).length > 1;
+
+  /// Every clock on [slots], in slot order.
+  static Iterable<HomeGridItem> clocksIn(List<HomeGridItem?> slots) =>
+      slots.nonNulls.where((item) => item.isClock);
 
   /// Every placed widget on [slots], in slot order.
   static Iterable<HomeGridItem> widgetsIn(List<HomeGridItem?> slots) sync* {
@@ -427,8 +525,9 @@ class HomeGridLayout {
     List<HomeGridItem?> slots,
     int startIndex,
     HomeGridItem item,
-    int pageSize,
-  ) {
+    int pageSize, {
+    bool aboveBottomRow = false,
+  }) {
     if (columns <= 0 || pageSize <= 0) return null;
     final start = math.max(0, startIndex);
     final end = _occupiedEnd(slots);
@@ -436,6 +535,7 @@ class HomeGridLayout {
     final cycle = gridPageSize > 0 ? _lcm(pageSize, gridPageSize) : pageSize;
     final limit = math.max(math.max(start, end), gridPageSize) + cycle;
     for (var index = start; index < limit; index += 1) {
+      if (aboveBottomRow && inBottomRow(index)) continue;
       if (canPlaceAt(slots, index, item, pageSize, ignoreAnchors: const {})) {
         return index;
       }
@@ -1011,15 +1111,19 @@ class HomeGridLayout {
   }
 
   /// A folder id no slot uses yet.
-  static String newFolderId(List<HomeGridItem?> slots) {
+  static String newFolderId(List<HomeGridItem?> slots) =>
+      _newId(HomeGridItem.folderIdPrefix, slots);
+
+  static String newClockId(HomeClockFace face, List<HomeGridItem?> slots) =>
+      _newId('${HomeGridItem.clockIdPrefix}${face.name}:', slots);
+
+  static String _newId(String prefix, List<HomeGridItem?> slots) {
     final used = {for (final item in slots) ?item?.id};
     var seed = DateTime.now().microsecondsSinceEpoch;
-    while (used.contains(
-      '${HomeGridItem.folderIdPrefix}${seed.toRadixString(36)}',
-    )) {
+    while (used.contains('$prefix${seed.toRadixString(36)}')) {
       seed += 1;
     }
-    return '${HomeGridItem.folderIdPrefix}${seed.toRadixString(36)}';
+    return '$prefix${seed.toRadixString(36)}';
   }
 
   static double rectOverlapArea(Rect a, Rect b) {

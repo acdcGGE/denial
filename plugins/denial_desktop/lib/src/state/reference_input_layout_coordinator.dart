@@ -8,6 +8,7 @@ import 'package:denial_flutter_sdk/input.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/platform.dart';
+import 'package:denial_flutter_sdk/rendering.dart' show windowCoverSize;
 
 import 'mobile_split_state.dart';
 import 'phone_desk_input.dart';
@@ -35,13 +36,14 @@ class ReferenceInputLayoutCoordinator {
     required ReferenceShellState state,
     required Size viewSize,
     required ShellInteractionSnapshot interactions,
+    required double statusBar,
     double edgePanelProgress = 0.0,
     double edgePanelViewportScroll = 0.0,
     double topInset = 0.0,
     bool appsMoving = false,
     bool resizeApps = false,
     required OskShape keyboardShape,
-    DenialWindow? overLockWindow,
+    DenialWindow? lockFrontWindow,
     DenialWindow? lockCameraWindow,
     HomeWidgetRegionsSnapshot homeWidgetRegions =
         HomeWidgetRegionsSnapshot.empty,
@@ -84,21 +86,19 @@ class ReferenceInputLayoutCoordinator {
               region.shift(-_sceneOrigin).intersect(Offset.zero & viewSize),
         ];
     // The window over the lock screen takes its touches; the keyboard stays
-    // with the lock screen. The camera keeps the gestures that leave it.
-    if (state.lockLayerVisible && overLockWindow != null) {
-      final leaves = overLockWindow == lockCameraWindow;
+    // with the lock screen. The swipe up that leaves it is the shell's, and
+    // over the camera so are those from the sides.
+    if (state.lockLayerVisible && lockFrontWindow != null) {
       _publishInputLayout(
         viewSize: viewSize,
-        shellRegions: <Rect>[
-          if (leaves) ReferenceShellMetrics.gestureRect(viewSize),
-        ],
-        edgeSwipeRegions: leaves
-            ? _backGestureRegions(viewSize, viewSize.height)
+        shellRegions: <Rect>[ReferenceShellMetrics.gestureRect(viewSize)],
+        edgeSwipeRegions: lockFrontWindow == lockCameraWindow
+            ? _backGestureRegions(viewSize, statusBar, viewSize.height)
             : const <InputEdgeSwipeRegion>[],
         windows: _inputRegionsForWindow(
-          window: overLockWindow,
+          window: lockFrontWindow,
           viewSize: viewSize,
-          fitWidth: resizeApps && overLockWindow.keyboardInset,
+          fitWidth: resizeApps && lockFrontWindow.keyboardInset,
           contentOffset: 0.0,
           inputBottom: viewSize.height,
           topInset: 0.0,
@@ -141,6 +141,7 @@ class ReferenceInputLayoutCoordinator {
           viewSize,
           overlay.geometry!.size,
           resolvedEdgePanelProgress,
+          statusBar: statusBar,
           shortcuts: shortcuts,
           shape: keyboardShape,
         ),
@@ -220,13 +221,13 @@ class ReferenceInputLayoutCoordinator {
       if (shellOwnsCanvas && !homeWidgetsInteractive)
         canvas
       else if (homeWidgetsInteractive) ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (!pillsEdge) ...[
           ReferenceShellMetrics.gestureRect(viewSize),
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
         ],
       ] else if (edgePanelActive) ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (edgePanelRect.height > 0.0) edgePanelRect,
         if (edgePanelRect.top >
             ReferenceShellMetrics.gestureKeyboardRect(viewSize).top)
@@ -238,7 +239,7 @@ class ReferenceInputLayoutCoordinator {
             shape: keyboardShape,
           ),
       ] else ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (!pillsEdge) ...[
           ReferenceShellMetrics.gestureRect(viewSize),
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
@@ -266,10 +267,10 @@ class ReferenceInputLayoutCoordinator {
     final edgeSwipeRegions = shellOwnsCanvas
         ? const <InputEdgeSwipeRegion>[]
         : <InputEdgeSwipeRegion>[
-            ..._backGestureRegions(viewSize, inputBottom),
+            ..._backGestureRegions(viewSize, statusBar, inputBottom),
             if (statusEdge)
               InputEdgeSwipeRegion(
-                rect: ReferenceShellMetrics.statusRect(viewSize),
+                rect: ReferenceShellMetrics.statusRect(viewSize, statusBar),
                 edge: InputEdge.top,
               ),
             if (pillsEdge && !edgePanelActive)
@@ -334,10 +335,12 @@ class ReferenceInputLayoutCoordinator {
 
   static List<InputEdgeSwipeRegion> _backGestureRegions(
     Size viewSize,
+    double statusBar,
     double bottom,
   ) {
     final strips = ReferenceShellMetrics.backGestureRects(
       viewSize,
+      statusBar: statusBar,
       bottom: bottom,
     );
     return <InputEdgeSwipeRegion>[
@@ -419,33 +422,32 @@ class ReferenceInputLayoutCoordinator {
         clipRect.isEmpty) {
       return const <InputWindowRegion>[];
     }
-    final widthScale = targetRect.width / frame.width;
-    final heightScale = targetRect.height / frame.height;
-    final scale = widthScale > heightScale ? widthScale : heightScale;
-    final frameLeft =
-        targetRect.left + (targetRect.width - frame.width * scale) / 2.0;
+    final drawn = windowCoverSize(frame.size, targetRect.size);
+    final scaleX = drawn.width / frame.width;
+    final scaleY = drawn.height / frame.height;
+    final frameLeft = targetRect.left + (targetRect.width - drawn.width) / 2.0;
     final frameTop = targetRect.top;
     final fullContentRect = Rect.fromLTWH(
       frameLeft,
       frameTop,
-      frame.width * scale,
-      frame.height * scale,
+      drawn.width,
+      drawn.height,
     );
     final clientRect = Rect.fromLTWH(
-      frameLeft + (content.left - frame.left) * scale,
-      frameTop + (content.top - frame.top) * scale,
-      content.width * scale,
-      content.height * scale,
+      frameLeft + (content.left - frame.left) * scaleX,
+      frameTop + (content.top - frame.top) * scaleY,
+      content.width * scaleX,
+      content.height * scaleY,
     );
     final rect = clientRect.intersect(clipRect);
     if (rect.isEmpty) {
       return const <InputWindowRegion>[];
     }
     final sourceRect = Rect.fromLTWH(
-      content.left + (rect.left - clientRect.left) / scale,
-      content.top + (rect.top - clientRect.top) / scale,
-      rect.width / scale,
-      rect.height / scale,
+      content.left + (rect.left - clientRect.left) / scaleX,
+      content.top + (rect.top - clientRect.top) / scaleY,
+      rect.width / scaleX,
+      rect.height / scaleY,
     );
     final regions = <InputWindowRegion>[];
     for (final popup in window.popupRootsFrontToBack) {
@@ -456,18 +458,18 @@ class ReferenceInputLayoutCoordinator {
           popupRect.height <= 0.0) {
         continue;
       }
-      final scaleX = popup.surfaceWidth / popupRect.width;
-      final scaleY = popup.surfaceHeight / popupRect.height;
+      final popupScaleX = popup.surfaceWidth / popupRect.width;
+      final popupScaleY = popup.surfaceHeight / popupRect.height;
       regions.add(
         InputWindowRegion(
           window: window,
           surfaceId: popup.surfaceId,
           rect: clipped,
           sourceRect: Rect.fromLTWH(
-            (clipped.left - popupRect.left) * scaleX,
-            (clipped.top - popupRect.top) * scaleY,
-            clipped.width * scaleX,
-            clipped.height * scaleY,
+            (clipped.left - popupRect.left) * popupScaleX,
+            (clipped.top - popupRect.top) * popupScaleY,
+            clipped.width * popupScaleX,
+            clipped.height * popupScaleY,
           ),
           z: zBase + popup.compositionOrder + 1,
           geometryLocked: true,
@@ -503,25 +505,30 @@ class ReferenceInputLayoutCoordinator {
     // Match the texture's top-centred BoxFit.cover, including the interval
     // between an output configure and the client's replacement buffer, or
     // its width fit for an app resized above the keyboard.
-    final widthScale = viewSize.width / frame.width;
-    final heightScale =
-        (viewSize.height - topInset).clamp(0.0, viewSize.height) / frame.height;
-    final scale = fitWidth || widthScale > heightScale
-        ? widthScale
-        : heightScale;
-    final frameLeft = (viewSize.width - frame.width * scale) / 2.0;
+    final drawn = fitWidth
+        ? frame.size * (viewSize.width / frame.width)
+        : windowCoverSize(
+            frame.size,
+            Size(
+              viewSize.width,
+              (viewSize.height - topInset).clamp(0.0, viewSize.height),
+            ),
+          );
+    final scaleX = drawn.width / frame.width;
+    final scaleY = drawn.height / frame.height;
+    final frameLeft = (viewSize.width - drawn.width) / 2.0;
     final frameTop = topInset - contentOffset;
     final fullContentRect = Rect.fromLTWH(
       frameLeft,
       frameTop,
-      frame.width * scale,
-      frame.height * scale,
+      drawn.width,
+      drawn.height,
     );
     final clientRect = Rect.fromLTWH(
-      frameLeft + (content.left - frame.left) * scale,
-      frameTop + (content.top - frame.top) * scale,
-      content.width * scale,
-      content.height * scale,
+      frameLeft + (content.left - frame.left) * scaleX,
+      frameTop + (content.top - frame.top) * scaleY,
+      content.width * scaleX,
+      content.height * scaleY,
     );
     final clip = Rect.fromLTRB(0, topInset, viewSize.width, inputBottom);
     final rect = clientRect.intersect(clip);
@@ -529,10 +536,10 @@ class ReferenceInputLayoutCoordinator {
       return const <InputWindowRegion>[];
     }
     final sourceRect = Rect.fromLTWH(
-      content.left + (rect.left - clientRect.left) / scale,
-      content.top + (rect.top - clientRect.top) / scale,
-      rect.width / scale,
-      rect.height / scale,
+      content.left + (rect.left - clientRect.left) / scaleX,
+      content.top + (rect.top - clientRect.top) / scaleY,
+      rect.width / scaleX,
+      rect.height / scaleY,
     );
     final regions = <InputWindowRegion>[];
     for (final popup in window.popupRootsFrontToBack) {
@@ -543,18 +550,18 @@ class ReferenceInputLayoutCoordinator {
           popupRect.height <= 0.0) {
         continue;
       }
-      final scaleX = popup.surfaceWidth / popupRect.width;
-      final scaleY = popup.surfaceHeight / popupRect.height;
+      final popupScaleX = popup.surfaceWidth / popupRect.width;
+      final popupScaleY = popup.surfaceHeight / popupRect.height;
       regions.add(
         InputWindowRegion(
           window: window,
           surfaceId: popup.surfaceId,
           rect: clipped,
           sourceRect: Rect.fromLTWH(
-            (clipped.left - popupRect.left) * scaleX,
-            (clipped.top - popupRect.top) * scaleY,
-            clipped.width * scaleX,
-            clipped.height * scaleY,
+            (clipped.left - popupRect.left) * popupScaleX,
+            (clipped.top - popupRect.top) * popupScaleY,
+            clipped.width * popupScaleX,
+            clipped.height * popupScaleY,
           ),
           z: popup.compositionOrder + 1,
           geometryLocked: true,

@@ -443,6 +443,8 @@ pub(in crate::flutter_runtime) struct ExternalTextureSlot {
     layer_unreported: bool,
     pub(in crate::flutter_runtime) current_sampled: bool,
     pub(in crate::flutter_runtime) expects_sample: bool,
+    /// The last frame staged was one no output draws.
+    undrawn: bool,
     /// When the two generations before the newest arrived.
     earlier_commits: [Option<Instant>; 2],
     /// The interval of the output that last advanced the slot.
@@ -487,6 +489,35 @@ impl ExternalTextureSlot {
             self.promote();
         }
         changed
+    }
+
+    /// Stages a new frame into this slot and returns whether outputs should be
+    /// dirtied to composite it.
+    ///
+    /// A window the shell does not list keeps only its newest buffer: older
+    /// buffers and explicit-sync release points go back to the client at once.
+    /// Its frames still redraw while an output draws it, as in Recents. Only
+    /// frames no output draws leave the outputs alone, so they do not defeat
+    /// Stagecraft's retained scene replay; when the window is drawn again (in
+    /// workspace overview or on a workspace switch), an unsampled buffer that
+    /// arrived meanwhile dirties once so it is never left stale.
+    pub(in crate::flutter_runtime) fn stage(
+        &mut self,
+        source: ExternalTextureSource,
+        expects_sample: bool,
+        visibility: FrameVisibility,
+        presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
+        layer: Option<LayerPlacement>,
+        damage: Option<&BufferDamage>,
+        now: Instant,
+    ) -> bool {
+        let undrawn = visibility == FrameVisibility::Undrawn;
+        let drawn_again = !undrawn && self.undrawn;
+        self.undrawn = undrawn;
+        let queued = self.queue(source, expects_sample, presentation, layer, damage, now);
+        let kept = visibility != FrameVisibility::Listed && self.keep_newest();
+        !undrawn
+            && (queued || kept || (drawn_again && self.current.is_some() && !self.current_sampled))
     }
 
     pub(in crate::flutter_runtime) fn queue(
@@ -1055,6 +1086,21 @@ impl ProducerArbiter {
     }
 }
 
+/// Where a client's new frame would show.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FrameVisibility {
+    /// The shell lists its window as visible: outputs take its frames one per
+    /// refresh.
+    #[default]
+    Listed,
+    /// The shell does not list its window, but an output may still draw it:
+    /// Recents draws an app that takes no input.
+    Unlisted,
+    /// The shell does not list its window, and no output's last frame showed
+    /// it: a new frame changes nothing on a screen.
+    Undrawn,
+}
+
 #[derive(Clone)]
 pub(crate) struct ExternalTextureFrame {
     pub texture_id: i64,
@@ -1062,8 +1108,7 @@ pub(crate) struct ExternalTextureFrame {
     pub presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
     source: ExternalTextureSource,
     pub(crate) expects_sample: bool,
-    /// Its window is off screen: nothing draws this texture until it shows.
-    pub(crate) hidden: bool,
+    pub(crate) visibility: FrameVisibility,
     /// What changed since the surface's previous frame; None: unknown.
     pub(crate) damage: Option<BufferDamage>,
     /// How a native window shows this buffer, set with `presentation`.
@@ -1164,7 +1209,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample,
-            hidden: false,
+            visibility: FrameVisibility::Listed,
             damage: None,
             layer: None,
         }
@@ -1183,7 +1228,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample: false,
-            hidden: false,
+            visibility: FrameVisibility::Listed,
             damage: None,
             layer: None,
         }
@@ -1207,7 +1252,7 @@ impl ExternalTextureFrame {
             presentation: None,
             source,
             expects_sample,
-            hidden: false,
+            visibility: FrameVisibility::Listed,
             damage: None,
             layer: None,
         }
@@ -1308,6 +1353,129 @@ mod cache_retirement_tests {
         assert!(slot.keep_newest());
         assert_eq!(slot.current.as_ref().unwrap().generation(), 4);
         assert!(!slot.has_queued());
+    }
+
+    #[test]
+    fn undrawn_stage_keeps_newest_without_dirtying_outputs() {
+        let mut slot = ExternalTextureSlot::default();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let now = Instant::now();
+
+        // Visible first frame dirties outputs.
+        assert!(slot.stage(
+            source(1),
+            true,
+            FrameVisibility::Listed,
+            None,
+            None,
+            None,
+            now
+        ));
+        slot.current_sampled = true;
+
+        // Hidden commits promote to current immediately without dirtying.
+        let s2 = source(2);
+        let s3 = source(3);
+        assert!(!slot.stage(s2, false, FrameVisibility::Undrawn, None, None, None, now));
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 2);
+        assert!(!slot.has_queued());
+        assert!(!slot.stage(
+            s3.clone(),
+            false,
+            FrameVisibility::Undrawn,
+            None,
+            None,
+            None,
+            now
+        ));
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 3);
+        assert!(!slot.has_queued());
+
+        // Becoming visible again with an unsampled buffer dirties once.
+        assert!(slot.stage(
+            s3.clone(),
+            true,
+            FrameVisibility::Listed,
+            None,
+            None,
+            None,
+            now
+        ));
+        assert!(!slot.stage(s3, true, FrameVisibility::Listed, None, None, None, now));
+
+        // If raster already sampled the latest buffer before visibility sync,
+        // becoming visible does not spuriously dirty again.
+        let s4 = source(4);
+        assert!(!slot.stage(
+            s4.clone(),
+            false,
+            FrameVisibility::Undrawn,
+            None,
+            None,
+            None,
+            now
+        ));
+        slot.current_sampled = true;
+        assert!(!slot.stage(s4, true, FrameVisibility::Listed, None, None, None, now));
+
+        // Unsampled non-hidden textures (such as cursor or screenshot frames)
+        // never trigger spurious dirtying on unchanged generations.
+        let mut cursor_slot = ExternalTextureSlot::default();
+        let s10 = source(10);
+        assert!(cursor_slot.stage(
+            s10.clone(),
+            false,
+            FrameVisibility::Listed,
+            None,
+            None,
+            None,
+            now
+        ));
+        assert!(!cursor_slot.stage(s10, false, FrameVisibility::Listed, None, None, None, now));
+    }
+
+    #[test]
+    fn a_drawn_window_the_shell_does_not_list_redraws_on_every_frame() {
+        let mut slot = ExternalTextureSlot::default();
+        let frames: Vec<_> = (0..=6)
+            .map(|revision| {
+                ExternalTextureSource::Shm(
+                    ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+                )
+            })
+            .collect();
+        let source = |revision: u64| frames[revision as usize].clone();
+        let now = Instant::now();
+        let mut stage = |revision, visibility| {
+            let listed = visibility == FrameVisibility::Listed;
+            let dirtied = slot.stage(source(revision), listed, visibility, None, None, None, now);
+            (dirtied, slot.current.as_ref().unwrap().generation())
+        };
+        assert_eq!(stage(1, FrameVisibility::Listed), (true, 1));
+        // Recents opens: the app takes no input, and its preview keeps moving.
+        for revision in 2..6 {
+            assert_eq!(stage(revision, FrameVisibility::Unlisted), (true, revision));
+        }
+        // Its preview has left the screen: nothing redraws for it.
+        assert_eq!(stage(6, FrameVisibility::Undrawn), (false, 6));
+        // Drawn again, still not listed: the frame that arrived meanwhile
+        // shows, although the client sends no newer one.
+        assert_eq!(stage(6, FrameVisibility::Unlisted), (true, 6));
+        // The same frame again redraws nothing once it was drawn.
+        slot.current_sampled = true;
+        assert!(!slot.stage(
+            source(6),
+            false,
+            FrameVisibility::Unlisted,
+            None,
+            None,
+            None,
+            now
+        ));
     }
 
     #[test]
@@ -1669,12 +1837,13 @@ mod cache_retirement_tests {
     fn direct_bypass_consumes_compatible_dmabuf_and_tracks_sampled_and_guards() {
         use smithay::backend::allocator::dmabuf::DmabufFlags;
 
-        let make_dmabuf = |w: u32, h: u32, fourcc: Fourcc, modifier: Modifier, flags: DmabufFlags| {
-            let mut builder = Dmabuf::builder((w as i32, h as i32), fourcc, modifier, flags);
-            let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
-            assert!(builder.add_plane(fd, 0, w * 4));
-            builder.build().unwrap()
-        };
+        let make_dmabuf =
+            |w: u32, h: u32, fourcc: Fourcc, modifier: Modifier, flags: DmabufFlags| {
+                let mut builder = Dmabuf::builder((w as i32, h as i32), fourcc, modifier, flags);
+                let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+                assert!(builder.add_plane(fd, 0, w * 4));
+                builder.build().unwrap()
+            };
         let make_source = |dmabuf: Dmabuf,
                            revision: u64,
                            color: Option<Arc<crate::color_space::SurfaceColor>>,
@@ -1695,7 +1864,13 @@ mod cache_retirement_tests {
         let now = Instant::now();
         let interval = Duration::from_millis(16);
         let mut slot = ExternalTextureSlot::default();
-        let dmabuf1 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let dmabuf1 = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (src1, guard1_weak) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot.queue(src1, true, None, None, None, now));
         assert!(!slot.current_sampled);
@@ -1725,8 +1900,20 @@ mod cache_retirement_tests {
         assert!(slot.try_consume_bypass(&baseline, interval).is_none());
 
         // Queue a compatible successor DMA-BUF and a lookahead successor.
-        let dmabuf2 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
-        let dmabuf3 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let dmabuf2 = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        let dmabuf3 = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (src2, guard2_weak) = make_source(dmabuf2.clone(), 2, None, true);
         let (src3, _guard3_weak) = make_source(dmabuf3.clone(), 3, None, true);
         assert!(slot.queue(src2, true, None, None, None, now + interval));
@@ -1761,7 +1948,13 @@ mod cache_retirement_tests {
         drop(candidate3);
 
         // Format mismatch -> fallback without mutating queued state.
-        let wrong_fourcc = make_dmabuf(64, 64, Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+        let wrong_fourcc = make_dmabuf(
+            64,
+            64,
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (bad_fmt, _) = make_source(wrong_fourcc, 4, None, true);
         assert!(slot.queue(bad_fmt, true, None, None, None, now + interval * 3));
         assert!(slot.try_consume_bypass(&baseline, interval).is_none());
@@ -1773,7 +1966,13 @@ mod cache_retirement_tests {
         let (s1, _) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot_size.queue(s1, true, None, None, None, now));
         slot_size.mark_sampled(1);
-        let wrong_size = make_dmabuf(128, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let wrong_size = make_dmabuf(
+            128,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (s2, _) = make_source(wrong_size, 2, None, true);
         assert!(slot_size.queue(s2, true, None, None, None, now + interval));
         assert!(slot_size.try_consume_bypass(&baseline, interval).is_none());
@@ -1783,7 +1982,13 @@ mod cache_retirement_tests {
         let (m1, _) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot_mod.queue(m1, true, None, None, None, now));
         slot_mod.mark_sampled(1);
-        let wrong_mod = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
+        let wrong_mod = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Invalid,
+            DmabufFlags::empty(),
+        );
         let (m2, _) = make_source(wrong_mod, 2, None, true);
         assert!(slot_mod.queue(m2, true, None, None, None, now + interval));
         assert!(slot_mod.try_consume_bypass(&baseline, interval).is_none());
@@ -1793,7 +1998,13 @@ mod cache_retirement_tests {
         let (i1, _) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot_inv.queue(i1, true, None, None, None, now));
         slot_inv.mark_sampled(1);
-        let inverted = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::Y_INVERT);
+        let inverted = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::Y_INVERT,
+        );
         let (i2, _) = make_source(inverted, 2, None, true);
         assert!(slot_inv.queue(i2, true, None, None, None, now + interval));
         assert!(slot_inv.try_consume_bypass(&baseline, interval).is_none());
@@ -1819,7 +2030,11 @@ mod cache_retirement_tests {
         slot_opaque.mark_sampled(1);
         let (o2, _) = make_source(dmabuf2.clone(), 2, None, false);
         assert!(slot_opaque.queue(o2, true, None, None, None, now + interval));
-        assert!(slot_opaque.try_consume_bypass(&baseline, interval).is_none());
+        assert!(
+            slot_opaque
+                .try_consume_bypass(&baseline, interval)
+                .is_none()
+        );
 
         // Presentation/transform/crop change -> fallback.
         let mut slot_pres = ExternalTextureSlot::default();
@@ -1834,7 +2049,14 @@ mod cache_retirement_tests {
             destination: [0.0, 0.0, 64.0, 64.0],
             ..Default::default()
         };
-        assert!(slot_pres.queue(p2, true, Some(changed_presentation), None, None, now + interval));
+        assert!(slot_pres.queue(
+            p2,
+            true,
+            Some(changed_presentation),
+            None,
+            None,
+            now + interval
+        ));
         assert!(slot_pres.try_consume_bypass(&baseline, interval).is_none());
 
         // SHM buffer -> fallback.
@@ -1843,7 +2065,14 @@ mod cache_retirement_tests {
         assert!(slot_shm.queue(h1, true, None, None, None, now));
         slot_shm.mark_sampled(1);
         let shm2 = ShmTextureFrame::new_owned(64, 64, 2, vec![0; 64 * 64 * 4]).unwrap();
-        assert!(slot_shm.queue(ExternalTextureSource::Shm(shm2), true, None, None, None, now + interval));
+        assert!(slot_shm.queue(
+            ExternalTextureSource::Shm(shm2),
+            true,
+            None,
+            None,
+            None,
+            now + interval
+        ));
         assert!(slot_shm.try_consume_bypass(&baseline, interval).is_none());
     }
 }

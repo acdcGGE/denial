@@ -394,9 +394,8 @@ install_settings_desktop_entry() {
     # The entry names the application's own icon, which a package installs.
     local sources="${SETTINGS_BINARY%/*}/settings.source-root"
     if [[ -f "$sources" ]]; then
-        install -Dm644 -- \
-            "$(< "$sources")/denial-apps/apps/settings/org.denialwm.Settings.png" \
-            "$USER_DATA_HOME/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+        install -Dm644 -t "$USER_DATA_HOME/icons/hicolor/512x512/apps" -- \
+            "$(< "$sources")"/denial-apps/apps/settings/org.denialwm.Settings*.png
     fi
 
     local rendered
@@ -1336,7 +1335,7 @@ PYSDK
             "$dart" analyze --fatal-infos
             if [[ "$package" == packages/denial_flutter_sdk ]]; then
                 # Core SDK persistence and lifecycle tests need no development engine.
-                "$dart" test test/glass_configuration_test.dart test/surface_events_test.dart test/settings_document_test.dart test/bridge_transport_test.dart test/system_bar_outputs_test.dart test/input_deck_settings_test.dart test/mpris_playback_protocol_test.dart test/power_profile_test.dart test/widget_catalog_repository_test.dart
+                "$dart" test test/glass_configuration_test.dart test/surface_events_test.dart test/settings_document_test.dart test/bridge_transport_test.dart test/system_bar_outputs_test.dart test/input_deck_settings_test.dart test/mpris_playback_protocol_test.dart test/power_profile_test.dart test/widget_catalog_repository_test.dart test/desktop_notification_test.dart
             fi
             if [[ "$package" == plugins/denial_pets ]]; then
                 # The perching rule is plain Dart.
@@ -1701,7 +1700,7 @@ show_session_state() {
         && grep -Fqx "org.freedesktop.impl.portal.Access=denial;gtk" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.RemoteDesktop=denial" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Inhibit=denial" "$PORTAL_FILE" \
-        && grep -Fqx "org.freedesktop.impl.portal.ScreenCast=wlr" "$PORTAL_FILE" \
+        && grep -Fqx "org.freedesktop.impl.portal.ScreenCast=denial" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Screenshot=wlr" "$PORTAL_FILE"; then
         printf 'ok       %-18s %s\n' "portal routing" "$PORTAL_FILE"
     else
@@ -1713,7 +1712,7 @@ show_session_state() {
         printf 'missing  %-18s %s\n' "wlr portal config" "$WLR_PORTAL_CONFIG"
     elif grep -Fqx "# Installed by $SCRIPT_DIR/denial-pc" "$WLR_PORTAL_CONFIG" \
         && grep -Fqx "chooser_type=dmenu" "$WLR_PORTAL_CONFIG" \
-        && grep -Fqx "chooser_cmd=$POLKIT_BINARY --screen-share" "$WLR_PORTAL_CONFIG"; then
+        && grep -Fqx "chooser_cmd=$PORTAL_BINARY --choose-source" "$WLR_PORTAL_CONFIG"; then
         printf 'ok       %-18s %s\n' "wlr portal config" "$WLR_PORTAL_CONFIG"
     else
         printf 'stale    %-18s %s (run install-session)\n' \
@@ -1812,7 +1811,7 @@ install_session() {
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" "$SESSION_TEMPLATE" > "$rendered"
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" \
         "$PORTAL_TEMPLATE" > "$portal_rendered"
-    sed -e "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" -e "s|@POLKIT_BINARY@|$POLKIT_BINARY|g" \
+    sed -e "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" \
         "$WLR_PORTAL_CONFIG_TEMPLATE" > "$wlr_portal_rendered"
     sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_PROGRAM@|$POLKIT_BINARY|g" \
         "$DENIAL_PORTAL_DBUS_TEMPLATE" > "$dbus_rendered"

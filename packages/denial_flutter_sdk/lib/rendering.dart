@@ -4,7 +4,7 @@ library;
 export 'src/widgets/backdrop_sampler.dart'
     show BackdropCell, BackdropSample, BackdropSampler;
 export 'src/widgets/app_icon.dart'
-    show AppIconImage, DeferredAppIcon, DesktopAppSvgLoader;
+    show AppIconImage, DeferredAppIcon, DesktopAppSvgLoader, precacheAppIcon;
 export 'src/widgets/desktop_window_snapshot.dart'
     show DesktopWindowSnapshotScope;
 export 'src/widgets/mobile_text_input_policy.dart' show MobileTextInputPolicy;
@@ -34,7 +34,12 @@ export 'src/widgets/window_backdrop_cache.dart'
         WindowBackdropSlice;
 export 'src/widgets/window_content_rect.dart' show WindowContentRect;
 export 'src/widgets/window_geometry.dart'
-    show kMaxPreviewAspect, kMinPreviewAspect, kPreviewAspect, windowAspect;
+    show
+        kMaxPreviewAspect,
+        kMinPreviewAspect,
+        kPreviewAspect,
+        windowAspect,
+        windowCoverSize;
 export 'src/widgets/window_plane.dart'
     show
         RenderWindowPlane,

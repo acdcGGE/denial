@@ -366,9 +366,7 @@ class PlacedWallpaperImage extends StatefulWidget {
   /// it.
   final WidgetBuilder? errorBuilder;
 
-  /// The size to decode at: zoomed in steps of a half, so a zoom being
-  /// changed decodes the picture again only now and then.
-  Size get _decodeSize => targetPixelSize * ((zoom * 2).ceil() / 2);
+  Size get _decodeSize => wallpaperDecodeSize(targetPixelSize, zoom);
 
   @override
   State<PlacedWallpaperImage> createState() => _PlacedWallpaperImageState();
@@ -507,9 +505,14 @@ class _PlacedWallpaperImageState extends State<PlacedWallpaperImage> {
       setState(_releaseSource);
       return;
     }
+    final backgroundColor = context.shellColors.launchSurface;
     final ui.Image image;
     try {
-      image = await drawScreenWallpaper(source.image, key);
+      image = await drawScreenWallpaper(
+        source.image,
+        key,
+        backgroundColor: backgroundColor,
+      );
     } on Object {
       // The decoded picture keeps being painted.
       return;

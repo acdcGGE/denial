@@ -401,6 +401,21 @@ copy of the application's widget tree. The reference desktop keeps current
 workspace and minimized surfaces presentation-visible. Custom shells must also
 publish visibility for any native surfaces they show.
 
+A window minimizes into its button, and comes back out of it, when the plugin
+wraps that button in `ShellMinimizeTarget(windowIds: ids, child: ...)`. The
+button is measured when a window goes or comes back, so it may move, resize or
+animate freely and costs nothing meanwhile. A plugin that paints its buttons
+itself calls `services.addMinimizeTarget(id, () => rect)` instead, with a
+rectangle in the scene's coordinates, and calls the returned release once the
+button is gone. Users who keep minimized windows on the desktop see them go into
+the button and then appear on the desktop; those come back from there.
+
+`moveWindowToWorkspace(id, workspaceId: n)` sends a window to another workspace,
+on its own monitor or on `monitorId`. The user stays where they are unless you
+pass `follow: true`. Workspaces are numbered from 1 to the `count` of
+`services.workspace(monitorId)`; while `services.workspacesEnabled` is false the
+call does nothing. A minimized window is restored on the workspace it goes to.
+
 For a temporary preview hover effect, call
 `services.emphasizeWindow(windowId, monitorId: monitorId)`
 and retain its returned release callback. The reference desktop fades other
@@ -548,6 +563,28 @@ for the details.
   layer instead of the scene behind it. A plain `Transform.scale` or
   translation keeps them live; fade those leaves individually.
 
+## Start a program
+
+Start anything that opens a window through the compositor, not with
+`Process.start`:
+
+```dart
+import 'package:denial_flutter_sdk/state.dart';
+
+ref.read(denialBridgeProvider).launchApplication(['gnome-network-displays']);
+```
+
+The program then gets the environment an application started from the launcher
+gets: the Wayland and X11 displays, the cursor size and the variables the user
+set for applications. It outlives the plugin. The call returns false when the
+command could not be sent; a program that does not exist is reported in
+Denial's log. For an application in the catalog use
+`services.launchApplication(id)`, described above.
+
+The shell runs inside the compositor, so `Process.start` hands a program the
+compositor's own environment, which names no display. Keep it for helpers that
+open no window and whose output the plugin reads.
+
 ## Access lower-level platform capabilities
 
 The SDK is the only Denial platform API. Do not depend on `denial_dart_shell`,
@@ -677,6 +714,42 @@ them all:
 Anyone can read the lock screen: show nothing private there. A status mark
 shows there too unless its state says `private`.
 
+### Open a panel from a quick settings tile
+
+A tile whose class also implements `ShellQuickTilePanel` opens a panel of its
+own on a long press. The shell draws the panel around the content, with the
+title on top, moves and closes it as its own panels and scrolls it when it is
+too tall. Declare only `ShellQuickTile` in `@Provides` and in `pubspec.yaml`.
+
+```dart
+@Provides(ShellQuickTile)
+final class VpnTile implements ShellQuickTile, ShellQuickTilePanel {
+  const VpnTile();
+
+  @override
+  String get id => 'example_plugin.vpn';
+  @override
+  QuickTileState? watch(BuildContext context, WidgetRef ref) => QuickTileState(
+    icon: Icons.vpn_lock_rounded,
+    title: 'VPN',
+    active: ref.watch(vpnProvider).connected,
+  );
+  @override
+  void activate(WidgetRef ref) => ref.read(vpnProvider.notifier).toggle();
+
+  @override
+  String panelTitle(BuildContext context) => 'VPN';
+  @override
+  Widget buildPanel(BuildContext context, {required VoidCallback close}) =>
+      ExitNodeList(onChosen: close);
+}
+```
+
+The content is as wide as the panel and as tall as it wants, so it brings no
+vertical scroll view of its own. Without `ShellQuickTilePanel` a long press on
+the tile does nothing. The shade, and the panel with it, also opens over the
+lock screen.
+
 ## Offer options in Settings
 
 Declare each option once, list it on a `ShellSettingsPage`, and watch it where it
@@ -706,6 +779,18 @@ final seconds = showSeconds.watch(ref);
 
 `SliderOption`, `ChoiceOption` and `TextOption` work the same way. All of them
 are in `plugin_settings.dart`.
+
+`ColorOption` is a color the user picks on a wheel, or black, or white. Until they
+do its value is null and the plugin uses a color of its own, which the row names:
+
+```dart
+const tint = ColorOption('example_plugin.tint');
+
+SettingsRow(tint, label: 'Color', noColor: 'Accent color')
+
+// In a ConsumerWidget:
+final color = tint.watch(ref) ?? context.shellTheme.accent;
+```
 
 `SettingsSubpage` is a row that opens a page of its own, for options that belong
 together. Give it an `on` when they are about something that can be turned off:
@@ -964,13 +1049,18 @@ status bar, and can show anything at any time:
 - `facts.statusBar` and `facts.room` are where the bar's line is and how much of
   it is free between the clock and the marks. `facts.statusBarShown` is false
   while an application fills the screen.
+- The icons of waiting notifications are in that room, after the clock. Say with
+  `facts.takeRoom` which part of the screen the drawing takes there, and they stay
+  clear of it; say null when it takes none, and when it is disposed.
 - `facts.banner` is the notification that comes in, `facts.player` the media
   player in use. Each has a `card`, Denial's own without a background, with its
   buttons and swipes, to put into a shape of your own.
 - Everything else comes from the public state, such as `batteryProvider`,
   `flashlightProvider` or `screenRecordingProvider`.
 - `frontCameraProvider` says where the front camera is in the screen, on a phone
-  that says it ([FRONT_CAMERA.md](hardware/FRONT_CAMERA.md)).
+  that says it ([FRONT_CAMERA.md](hardware/FRONT_CAMERA.md)), and
+  `screenCornersProvider` how round the screen's corners are
+  ([SCREEN_CORNERS.md](hardware/SCREEN_CORNERS.md)).
 - Put a `ShellInputRegion` around what takes touches. Everything outside it goes
   to what is below. `HitTestBehavior.translucent` lets a pull down on the status
   bar still open the shade.

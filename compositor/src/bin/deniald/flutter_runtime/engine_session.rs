@@ -125,8 +125,8 @@ impl PreparedFlutterRenderer {
         self.configuration.validate(expected)?;
         // No engine or callback can own this handler yet. Assign the generation
         // only at handoff, before it becomes visible to Flutter's threads.
-        let handler = Arc::get_mut(&mut self.handler)
-            .ok_or("prepared Flutter renderer is already shared")?;
+        let handler =
+            Arc::get_mut(&mut self.handler).ok_or("prepared Flutter renderer is already shared")?;
         handler.assign_generation(generation);
         handler.assign_scan_vm_service_uri(scan_vm_service_uri);
         *lock(&self.handler.completion_owner) = Arc::downgrade(&self.handler);
@@ -221,8 +221,15 @@ impl FlutterRuntime {
         let handler = prepared.into_handler(
             &expected,
             generation,
-            factory.project.runtime != DartRuntimeMode::Aot,
+            factory.project.runtime.exposes_vm_service(),
         )?;
+        // The engine before this one is gone, and with it the last frame of any
+        // output that left.
+        crate::client_visibility::retain_views(|view_id| {
+            runtime_render_outputs
+                .iter()
+                .any(|output| output.render_view_id.get() == view_id)
+        });
         // The output pools are already built: an HDR output among them makes
         // the scene extended, and Impeller must keep its range.
         let project = EngineProject {
@@ -319,6 +326,8 @@ impl FlutterRuntime {
             accepted_rotation_offer: None,
             lock_camera_request: None,
             published_lock_camera: crate::lock_camera::CLOSED_PACKET,
+            pending_stay_awake: None,
+            published_stay_awake: false,
             system_commands: system_command::SystemCommandHandler::new(
                 wayland_display,
                 x11_display,
