@@ -178,6 +178,7 @@ impl WireBridge {
         Ok((encoded, displaced_windows))
     }
 
+    #[cfg(test)]
     pub fn update_windows_and_widgets(
         &mut self,
         revision: u64,

@@ -36,6 +36,7 @@ const _: () = {
 
 /// Branchless exact check for `m.0[6] == 0.0 && m.0[7] == 0.0 && m.0[8] == 1.0`,
 /// collapsing 3 FP comparisons + 3 branches into 1 integer comparison.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 fn is_unit_affine_row2(m: &Matrix3) -> bool {
     const ONE_BITS: u32 = 1.0f32.to_bits();

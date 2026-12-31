@@ -20,10 +20,15 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::mem::MaybeUninit;
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    allow(unused_imports)
+)]
 use std::ptr::addr_of_mut;
 
 /// Small-path fast capacity (covers rounded rects, squircles, wavy reveals
 /// with <= 64 edges in a < 2 KiB stack frame, avoiding stack probes).
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 const SMALL_EDGES: usize = 64;
 
 /// Maximum number of edges supported by `path_inscribed_interior`.
@@ -37,6 +42,7 @@ const NON_VERT_EPS: f32 = 1e-3;
 
 /// 32-byte aligned Structure-of-Arrays edge storage on the stack.
 /// Only `[0..n_pad8]` is initialized and accessed per call.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[repr(C, align(32))]
 struct EdgeSoa<const N: usize> {
     x0: [f32; N],
@@ -214,6 +220,7 @@ pub fn path_inscribed_interior_scalar(
 
 /// Outlined fallback sort so `driftsort` scratch space never bloats the hot
 /// SIMD stack frame.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn sort_xs_cold(xs: &mut [f32]) {
@@ -221,6 +228,7 @@ fn sort_xs_cold(xs: &mut [f32]) {
 }
 
 /// Outlined fallback sort for disconnected polygons with > 8 coalesced Y-spans.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn sort_y_spans_cold(spans: &mut [(f32, f32)]) {
@@ -229,6 +237,7 @@ fn sort_y_spans_cold(spans: &mut [(f32, f32)]) {
 
 /// Branchless compare-swap for two finite `f32` values (compiles to `fcmp` +
 /// `fcsel` on AArch64 without sNaN-quieting `fminnm s, s, s` ops).
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[inline(always)]
 fn cswap_finite(xs: &mut [f32], i: usize, j: usize) {
     let a = xs[i];
@@ -240,6 +249,7 @@ fn cswap_finite(xs: &mut [f32], i: usize, j: usize) {
 
 /// Optimal branchless sorting networks for `xs.len() <= 8` when all values are
 /// finite (`sum_finite == true`), falling back to `sort_xs_cold` otherwise.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[inline(always)]
 fn sort_xs_fast(xs: &mut [f32], sum_finite: bool) {
     let n = xs.len();
@@ -258,6 +268,7 @@ fn sort_xs_fast(xs: &mut [f32], sum_finite: bool) {
 }
 
 /// Out-of-the-way sorting networks for `3 <= xs.len() <= 8` finite elements.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[inline]
 fn sort_xs_network_3_to_8(xs: &mut [f32]) {
     match xs.len() {
@@ -344,6 +355,7 @@ fn sort_xs_network_3_to_8(xs: &mut [f32]) {
 /// Online interval coalescer for Y-spans: merges any overlapping or touching
 /// interval `[s0, s1]` into the active span `(cur_s0, cur_s1)` without changing
 /// the exact set union.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[inline(always)]
 fn push_or_coalesce_span<const N: usize>(
     spans: &mut [MaybeUninit<(f32, f32)>; N],
@@ -370,6 +382,7 @@ fn push_or_coalesce_span<const N: usize>(
 }
 
 /// Finds the widest uncovered Y-gap inside `[by0, by1]` given coalesced spans.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 #[inline(always)]
 fn widest_y_gap(spans: &mut [(f32, f32)], by0: f32, by1: f32) -> (f32, f32) {
     let n = spans.len();

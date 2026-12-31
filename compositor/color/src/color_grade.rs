@@ -146,9 +146,13 @@ impl Grade {
             matrix_is_identity: self.matrix_is_identity(),
             curves,
             curves_are_identity: self.curves_are_identity(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             has_contrast: curves.slope != 1.0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             has_lift: curves.lift.map(|v| v != 0.0),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             has_gain: curves.gain.map(|v| v != 1.0),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             has_power: curves.power.map(|v| v != 1.0),
         }
     }
@@ -196,9 +200,13 @@ struct Prepared {
     matrix_is_identity: bool,
     curves: Curves,
     curves_are_identity: bool,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     has_contrast: bool,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     has_lift: [bool; 3],
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     has_gain: [bool; 3],
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     has_power: [bool; 3],
 }
 
@@ -304,34 +312,54 @@ pub fn sample(lut: &Lut, color: [f32; 3]) -> [f32; 3] {
 mod simd {
     use std::mem::MaybeUninit;
 
-    use super::{LUMA, PIVOT, Prepared};
+    use super::Prepared;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    use super::{LUMA, PIVOT};
 
     // Bit pattern of sqrt(0.5) = 0.70710677 for range-reducing mantissas into
     // [sqrt(0.5), sqrt(2.0)).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const SQRT_HALF_BITS: i32 = 0x3f35_04f3_u32 as i32;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const MANTISSA_MASK: i32 = 0x007f_ffff;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const EXP_BIAS: i32 = 127;
 
     // Degree-6 minimax polynomial for log2(1 + f) / f on [sqrt(0.5) - 1, sqrt(2) - 1].
     // Exact at f = 0 (log2(1.0) = 0.0); max abs error < 4.2e-6.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const LOG2_C0: f32 = 1.442_700_4;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const LOG2_C1: f32 = -0.721_195_76;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const LOG2_C2: f32 = 0.479_925_57;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const LOG2_C3: f32 = -0.366_925_78;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const LOG2_C4: f32 = 0.316_898_2;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const LOG2_C5: f32 = -0.202_289_27;
 
     // Degree-4 minimax polynomial for (exp2(r) - 1) / r on [-0.5, 0.5].
     // Exact at r = 0 (exp2(0.0) = 1.0); max rel error < 7.0e-6.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const EXP2_C1: f32 = 0.693_136_75;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const EXP2_C2: f32 = 0.240_225_3;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const EXP2_C3: f32 = 0.055_838_283;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const EXP2_C4: f32 = 0.009_656_71;
 
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const INV_PIVOT: f32 = 1.0 / PIVOT;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const ONE_MINUS_PIVOT: f32 = 1.0 - PIVOT;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const INV_ONE_MINUS_PIVOT: f32 = 1.0 / (1.0 - PIVOT);
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const GAMMA_DECODE: f32 = 2.2;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     const GAMMA_ENCODE: f32 = 1.0 / 2.2;
 
     /// Generates `fast_pow`, `contrast_curve_vec`, `apply_rgb`, `bake_direct`,

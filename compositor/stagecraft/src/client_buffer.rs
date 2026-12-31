@@ -152,10 +152,16 @@ pub fn copy_shm_as_rgba8(src: &[u8], dst: &mut [u8], format: ShmPixelFormat) {
         dst[..len].copy_from_slice(&src[..len]);
         return;
     }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let swap_rb = format.is_bgra();
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let force_opaque = format.is_opaque();
     let mut s = src.as_ptr();
     let mut d = dst.as_mut_ptr();
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(unused_mut)
+    )]
     let mut pixels = len / 4;
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
